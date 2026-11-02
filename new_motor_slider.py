@@ -14,6 +14,18 @@
 """
 from __future__ import annotations
 
+import os
+import sys
+
+try:                                    # tkinter 가 없는 파이썬(conda 등)으로 실행되면 시스템 파이썬으로 다시 실행
+    import tkinter  # noqa: F401
+except ImportError:
+    if os.name != "nt" and os.path.realpath(sys.executable) != "/usr/bin/python3.10" \
+            and os.path.exists("/usr/bin/python3") and not os.environ.get("_ENDOWRIST_REEXEC"):
+        os.environ["_ENDOWRIST_REEXEC"] = "1"
+        os.execv("/usr/bin/python3", ["/usr/bin/python3", *sys.argv])
+    raise
+
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -22,7 +34,7 @@ import serial
 from serial.tools import list_ports
 
 # ---- 설정 (5wire 와 같은 값) -------------------------------------------
-PORT = "COM3"
+PORT = "COM3" if os.name == "nt" else "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D048071-if00"
 BAUD = 1000000
 MOTORS = [(1, "Pitch"), (2, "셰프트 회전"), (3, "왼쪽 Jaw"), (4, "오른쪽 Jaw")]
 
@@ -47,7 +59,7 @@ R_ACC, R_TORQUE, R_LIMIT, R_POS, R_TEMP = 41, 40, 48, 56, 63
 DEG_PER_STEP = 360.0 / STEPS_PER_REV
 
 
-ORIGINS = [2026, 2113, 2096, 2090]   # MOTORS 순서대로 0도 자리 (new_axis_slider.py 와 같은 값)
+ORIGINS = [2025, 2075, 2124, 2126]   # MOTORS 순서대로 0도 자리 (new_axis_slider.py 와 같은 값)
 
 
 def deg_to_step(i: int, deg: float) -> int:

@@ -24,6 +24,18 @@ new_axis_slider.py 위에 캘리브레이션 기능을 얹은 것. 역구동이 
 """
 from __future__ import annotations
 
+import os
+import sys
+
+try:                                    # tkinter 가 없는 파이썬(conda 등)으로 실행되면 시스템 파이썬으로 다시 실행
+    import tkinter  # noqa: F401
+except ImportError:
+    if os.name != "nt" and os.path.realpath(sys.executable) != "/usr/bin/python3.10" \
+            and os.path.exists("/usr/bin/python3") and not os.environ.get("_ENDOWRIST_REEXEC"):
+        os.environ["_ENDOWRIST_REEXEC"] = "1"
+        os.execv("/usr/bin/python3", ["/usr/bin/python3", *sys.argv])
+    raise
+
 import json
 import os
 import time
@@ -46,7 +58,7 @@ CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib_axi
 AXIS_UI = {"Roll": (-180.0, 180.0), "Pitch": (-100.0, 100.0),
            "Yaw": (-120.0, 120.0), "Grip": (-30.0, 180.0)}
 NOMINAL = {"Roll": 180.0, "Pitch": 70.0, "Yaw": 90.0, "Grip": 90.0}   # 한계 값 칸의 처음 값
-DEAD_RATIO = 0.03              # 비율 절댓값이 이보다 작으면 0 으로 본다
+DEAD_RATIO = 0.05              # 비율 절댓값이 이보다 작으면 0 으로 본다
 ASYM_RATIO = 0.05              # + / - 한계의 비율이 이만큼 다르면 비대칭으로 알린다
 
 
@@ -124,6 +136,71 @@ def analyze(limits, origins, current):
     return new, lines
 
 
+# ---- 슬라이더 코드에 반영 -------------------------------------------------------
+_DIR = os.path.dirname(os.path.abspath(__file__))
+_MOTOR_COMMENT = ["모터1 Pitch", "모터2 셰프트", "모터3 왼쪽 Jaw", "모터4 오른쪽 Jaw"]
+
+
+def slider_limits(matrix, origins, limits, current):
+    """한계 점 기록 -> 모터별 (최소, 최대) 변위. 모터는 자기 몫이 가장 큰 축(Roll/Pitch/Yaw)의 한계 점에서 읽는다.
+    그 축의 + / - 점이 둘 다 없으면 current 를 그대로 둔다."""
+    out = [tuple(x) for x in current]
+    for i in range(4):
+        j = max(range(3), key=lambda k: abs(matrix[i][k]))
+        pts = limits.get(AXES[j]) or {}
+        devs = [(s["motor_step"][i] - origins[i]) * DEG_PER_STEP for s in pts.values()]
+        if len(devs) == 2:
+            out[i] = (round(min(devs), 1), round(max(devs), 1))
+    return out
+
+
+def sync_to_slider(origins, matrix, limits) -> str:
+    """new_axis_slider.py 와 new_motor_slider.py 의 ORIGINS / MATRIX / MOTOR_LIMIT 줄을 고쳐 쓴다."""
+    import re
+    done = []
+    path = os.path.join(_DIR, "new_axis_slider.py")
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    sec = src.split("MOTOR_LIMIT = ")[1].split("LIMIT_MARGIN_DEG")[0]
+    cur_limit = [(float(x), float(y)) for x, y in re.findall(r"\((-?[\d.]+), (-?[\d.]+)\)", sec)]
+    lim = slider_limits(matrix, origins, limits, cur_limit)
+
+    matrix = [[0.0 if abs(c) < DEAD_RATIO else c for c in r] for r in matrix]
+    new_origins = "ORIGINS = [" + ", ".join(str(int(o)) for o in origins) + "]"
+    src2, n1 = re.subn(r"^ORIGINS = \[[^\]]*\]", new_origins, src, count=1, flags=re.M)
+
+    rows = []
+    for i in range(4):
+        body = ", ".join(f"{matrix[i][j]:+8.4f}" for j in range(4))
+        rows.append(("MATRIX = [[" if i == 0 else "          [") + body + ("]]" if i == 3 else "],")
+                    + f"     # {_MOTOR_COMMENT[i]}")
+    src2, n2 = re.subn(r"^MATRIX = \[\[.*?\]\]     # [^\n]*", "\n".join(rows), src2, count=1, flags=re.M | re.S)
+
+    why = ["Pitch +-70 한계 점", "Roll +-180 한계 점", "Yaw +-95 한계 점", "Yaw +-95 한계 점"]
+    lrows = []
+    for i in range(4):
+        lrows.append(("MOTOR_LIMIT = [" if i == 0 else "               ") + f"({lim[i][0]}, {lim[i][1]})"
+                     + ("]" if i == 3 else ",") + f"     # {_MOTOR_COMMENT[i]} <- {why[i]}")
+    src2, n3 = re.subn(r"^MOTOR_LIMIT = \[.*?\]     # [^\n]*", "\n".join(lrows), src2, count=1, flags=re.M | re.S)
+    if (n1, n2, n3) != (1, 1, 1):
+        return f"[슬라이더 반영 실패] 줄을 못 찾음 (ORIGINS {n1}, MATRIX {n2}, MOTOR_LIMIT {n3}) - 슬라이더 파일은 그대로"
+    compile(src2, path, "exec")                      # 문법이 깨졌으면 쓰지 않는다
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src2)
+    done.append("new_axis_slider.py")
+
+    mpath = os.path.join(_DIR, "new_motor_slider.py")
+    with open(mpath, encoding="utf-8") as f:
+        msrc = f.read()
+    msrc2, n = re.subn(r"^ORIGINS = \[[^\]]*\]", new_origins, msrc, count=1, flags=re.M)
+    if n == 1:
+        compile(msrc2, mpath, "exec")
+        with open(mpath, "w", encoding="utf-8") as f:
+            f.write(msrc2)
+        done.append("new_motor_slider.py")
+    return "슬라이더 코드에 반영: " + ", ".join(done)
+
+
 # ---- 창 --------------------------------------------------------------------
 class App:
     def __init__(self, root: tk.Tk):
@@ -142,6 +219,7 @@ class App:
         self.origins = list(DEFAULT_ORIGINS)
         self.matrix = [list(r) for r in DEFAULT_MATRIX]
         self.limits: dict = {}
+        self.sync_note = ""
         self._load()
 
         self.goal = [0.0] * 4                  # 모터 목표 (원점 기준 도)
@@ -182,6 +260,11 @@ class App:
                            "limits": self.limits}, f, ensure_ascii=False, indent=2)
         except Exception as exc:
             self.status.set(f"[저장 실패] {exc}")
+            return
+        try:
+            self.sync_note = sync_to_slider(self.origins, self.matrix, self.limits)
+        except Exception as exc:
+            self.sync_note = f"[슬라이더 반영 실패] {exc}"
 
     # -- UI --
     def _build(self) -> None:
@@ -447,7 +530,7 @@ class App:
         self._apply_goal([0.0] * 4)
         self._save()
         self._refresh_analysis()
-        self.status.set(f"원점 설정: ORIGINS = {self.origins}  (한계 기록은 step 으로 저장돼 새 원점 기준으로 다시 분석됨)")
+        self.status.set(f"원점 설정: ORIGINS = {self.origins}  (한계 기록은 step 으로 저장돼 새 원점 기준으로 다시 분석됨)" + "  |  " + self.sync_note)
 
     def mark_limit(self, a: str, side: str) -> None:
         pos = self._read_all()
@@ -462,14 +545,14 @@ class App:
         self.limits.setdefault(a, {})[side] = {"axis_value": v, "motor_step": pos}
         self._save()
         self._refresh_analysis()
-        self.status.set(f"{a} {side} 한계 {v:+g}도 기록: step {pos}")
+        self.status.set(f"{a} {side} 한계 {v:+g}도 기록: step {pos}" + "  |  " + self.sync_note)
 
     def apply_matrix(self) -> None:
         self.matrix = [list(r) for r in self.proposed]
         self._save()
         self._apply_goal(self.goal)                 # 모터는 그대로, 축 표시만 새 행렬로
         self._refresh_analysis()
-        self.status.set("분석 행렬을 적용했습니다 (calib_axis.json 에 저장)")
+        self.status.set("분석 행렬을 적용했습니다 (calib_axis.json 에 저장)" + "  |  " + self.sync_note)
 
     def clear_limits(self) -> None:
         self.limits = {}
