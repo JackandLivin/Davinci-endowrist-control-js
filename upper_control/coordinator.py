@@ -1,0 +1,632 @@
+"""coordinator.py  -  상위 제어기: 손 명령 하나 -> 집게 목표 하나 -> FR3 / 엔도리스트 분담
+
+계산만 한다 (ROS, 창, 서보 없음). upper_teleop.py 가 200 Hz 로 부르고,
+coord_sim.py 가 가짜 FR3 + 가짜 손목으로 시험한다.
+
+추종 방식 (--follow button, 기본)
+    [펜 제어 켜기] 뒤 앞 버튼을 한 번 누르면 그 순간의 펜 위치/자세와 집게 끝 위치/자세를 원점으로 묶고,
+    그때부터 버튼과 상관없이 펜의 상대 움직임(위치 x 배율, 자세 1:1)을 계속 따라간다. 뒤 버튼 = Jaw 벌림.
+    앞 버튼을 한 번 더 누르면 종료 (Ctrl-C 와 같다).
+    위치는 Touch 장치 기준 (map_frame device): 손 오른쪽/위/앞(장치 반대쪽) = 기구 오른쪽/위/넣기.
+    펜을 어떻게 쥐었든 같다. 기구 쪽 '앞' = 누른 순간의 셰프트 방향, '위' = 세계 위쪽을 셰프트에 수직으로. (--follow hold = 예전처럼 앞 버튼 누르는 동안만, 래칫)
+
+트로카 (구멍) 기준 제한 - FR3 팁 명령에 건다
+    구멍 = 제어기 trocar_pose (없으면 시작 팁 + --trocar-depth). FR3 팁 = 펴진 집게 끝.
+    가볍게 넘으면 자른다: 시작 셰프트 축에서 --pivot-max 이내, 깊이 --depth-min ~ --depth-max.
+안전 정지 - 크게 넘으면 추종을 끊고 그 자리에 선다 (창에서 다시 켜고 앞 버튼으로 새로 묶어야 한다)
+    펜 튐 / 펜 과속 / 펜 데이터 끊김 / FR3 가 명령을 못 따라감 / 피벗·깊이 한계를 크게 넘는 요청 /
+    FR3 governor 강하게 걸림 / tip_pose 끊김.
+
+한 틱의 흐름
+    펜 (위치, 자세, 버튼)
+     -> 기준   클러치 / 앵커 / 배율 -> 집게 목표 하나: 제어점 위치 p*, 집게 세계 자세 W*, Grip g*
+     -> 분담   FR3   팁 위치  = p* - (FR3 팁 -> 제어점)                       위치 3
+                     셰프트 롤 = 손목 Roll 의 느린 성분을 넘겨받는다              롤 1 (나눔)
+               손목  자세 = Cᵀ · R_tipᵀ · W_cmd  (R_tip 은 실측, 피벗 보상)     Roll / Pitch / Yaw
+                     Grip = g*
+     -> 시간   손목 자세 목표에 FR3 팁과 같은 모양의 지연: W_cmd = 지연(W*)
+     -> 한계   손목 부드러운 한계, 롤 넘김의 J7 / 케이블 / governor 정지
+
+무엇을 나눌 수 있나
+    손: 위치 3 + 자세 3 + Grip.   FR3 (RCM): 팁 위치 3 + 셰프트 롤 1.   손목: Roll / Pitch / Yaw + Grip.
+    셰프트 기울기는 팁 위치가 정한다 (트로카를 지나야 하므로). 손목은 평행 이동을 못 하고, 돌면
+    집게 끝이 손목 레버(Pitch 축 -> 집게 끝, 10.7 + 19.5 = 약 30 mm)만큼 쓸릴 뿐이다. 그래서
+
+    성분             FR3                              손목                          손잡이
+    위치 3           전부 + 손목 레버를 λ 만큼 보상      레버의 (1-λ) 만큼                --rot-center λ
+    기울기 2         팁 위치가 정한 셰프트 기울기         나머지 전부 (피벗 보상)            없음 (기하)
+    셰프트 롤 1      느린 성분 (넘겨받기)                빠른 성분 + 넘기기 전 전부         --roll-share ...
+    Grip             -                                전부
+    시간             기준 (팁 L 80 + T 210 ms)          FR3 만큼 늦춰서 맞춘다            --wrist-delay / --wrist-tau
+
+    λ (--rot-center): 펜을 돌리기만 했을 때 제자리에 있는 점.
+        1 = 집게 끝 (dVRK 방식). 손목이 돈 만큼 FR3 가 레버를 보상해서 집게 끝이 안 움직인다.
+        0 = 손목 Pitch 축. FR3 는 회전에 안 움직이고, 집게 끝은 손목 레버만큼 쓸린다 (사람 손목처럼).
+    롤: 손목 Roll 은 빠르고 범위가 넓지만(약 ±177도) 래칫으로 같은 쪽으로 계속 돌리면 끝에 닿는다.
+        FR3 J7 은 같은 축이다. 손목 Roll 이 가운데에서 --roll-deadband 넘게 벗어나면 FR3 가
+        천천히 그만큼 돌고(--roll-tau, --roll-rate), 손목은 실측 R_tip 으로 그만큼 거꾸로 돈다.
+        같은 축 둘이 반대로 도는 것이라 집게의 공간 자세와 집게 끝 위치는 그대로다 (영공간 운동).
+"""
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass, field
+
+import numpy as np
+
+import os as _os
+import sys as _sys
+# 손목 제어기 (이 폴더의 상위 = Endowrist 저장소) 의 모듈을 쓴다: fr3_endowrist, new_axis_slider
+_ENDOWRIST = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..")
+if _ENDOWRIST not in _sys.path:
+    _sys.path.insert(0, _os.path.normpath(_ENDOWRIST))
+import fr3_endowrist as fe
+from fr3_endowrist import (GIMBAL_DEG, GRIP_CLOSED, GRIP_RATE, GRIP_USER_MAX, OVER_WARN_DEG,
+                           SOFT_ZONE_DEG, Rot, soft_clip, tip_angles, tip_rot)
+from new_axis_slider import AXES, GRIP_MAX, GRIP_MIN, RANGE, STEP_PER_DEG, motor_deg, yaw_interval
+
+# FR3 J7 한계 (franka_description joint_limits.yaml, 제어기 k_joint_lower/upper 와 같은 값) [rad]
+J7_LOWER, J7_UPPER = -3.0508, 3.0508
+# roll_command 를 +1 rad 늘리면 J7 이 몇 rad 도나. 공구가 플랜지 z 축을 따라 곧게 붙어 있어서
+# (tool_tip rpy(180,0,135), 셰프트 = 플랜지 +z = J7 축) 셰프트 둘레 롤이 곧 J7 이다.
+J7_PER_ROLL = 1.0
+# FR3 가 셰프트 둘레로 +φ 돌면 손목 Roll 축 값은 ROLL_SIGN·φ 만큼 바뀐다 (실측 R_tip 으로 풀기 때문).
+# coord_sim.py --selftest 가 확인한다.
+ROLL_SIGN = fe.ANGLE_SIGN["Roll"]
+# 시작 직후 FR3 roll_command 를 '놓음'(clutch 0) 으로 보내는 틱 수. 제어기가 그동안 지금 롤에 기준을 다시 잡는다.
+ROLL_ANCHOR_TICKS = 40          # 200 Hz 로 0.2 s
+TOGGLE_MIN_S = 0.3              # 앞 버튼 시작/멈춤 사이 최소 간격 [s] (버튼 떨림으로 두 번 바뀌지 않게)
+
+
+# ---- 설정 -------------------------------------------------------------------
+@dataclass
+class Geometry:
+    """FR3 팁 -> 손목 -> 집게 끝. 기구 = da Vinci S Maryland Bipolar Forceps 420172.
+
+    FR3 제어기의 팁(ne_t_ee_z 로 잡은 점)은 손목을 폈을 때의 집게 끝이다. 그래서 Pitch 축은 FR3 팁보다
+    (Pitch->Yaw + Yaw->집게 끝) 만큼 뒤에 있다: tip_to_pitch = -(pitch_to_yaw + yaw_to_jaw) (None 이면 이 값).
+    """
+    mount_roll: float = 0.0          # FR3 팁 좌표계 -> 손목 좌표계, 셰프트 둘레 [도]
+    tip_to_pitch: float | None = None  # FR3 팁 -> Pitch 축, 셰프트 따라 앞으로 [m] (음수 = 뒤)
+    pitch_to_yaw: float = 0.0107     # Pitch 축 -> Yaw 축 [m] (dVRK MARYLAND_BIPOLAR_FORCEPS_420172)
+    yaw_to_jaw: float = 0.0195       # Yaw 축(앞쪽 핀) -> 집게 끝 [m] (실측 약 19.5 mm, 2026-11-09)
+    mount: Rot = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.mount = Rot(fe._rz(self.mount_roll))
+        if self.tip_to_pitch is None:
+            self.tip_to_pitch = -(self.pitch_to_yaw + self.yaw_to_jaw)
+
+    def wrist_rot(self, W: Rot, R_tip: np.ndarray) -> Rot:
+        """집게 세계 자세 W 를 내려면 손목이 낼 회전 (tip_rot 좌표). 손목 각은 tip_angles(이것)."""
+        return self.mount.inv() * Rot(R_tip.T @ W.m)
+
+    def jaw(self, R_tip: np.ndarray, q: dict) -> Rot:
+        """손목 각 q 에서 집게 세계 자세."""
+        return Rot(R_tip) * self.mount * tip_rot(q)
+
+    def lever(self, W: Rot, R_tip: np.ndarray) -> np.ndarray:
+        """Pitch 축 -> 집게 끝 (세계). 손목 좌표계는 z 가 플랜지 쪽이라 앞(먼 쪽)은 -z."""
+        yaw = self.wrist_rot(W, R_tip).as_euler_zxy()[2]            # 기하학적 Yaw [도]
+        return W.m @ (fe._ry(yaw).T @ np.array([0.0, 0.0, -self.pitch_to_yaw])
+                      + np.array([0.0, 0.0, -self.yaw_to_jaw]))
+
+    def offset(self, W: Rot, R_tip: np.ndarray, lam: float = 1.0) -> np.ndarray:
+        """FR3 팁 -> 제어점 (세계). lam = 1 이면 집게 끝, 0 이면 Pitch 축."""
+        return -self.tip_to_pitch * R_tip[:, 2] + lam * self.lever(W, R_tip)
+
+
+@dataclass
+class Split:
+    """FR3 / 손목 분담 설정."""
+    rot_center: float = 1.0          # λ: 1 = 집게 끝 고정 (FR3 가 레버 보상), 0 = Pitch 축 고정
+    roll_share: bool = True          # 손목 Roll 의 느린 성분을 FR3 J7 이 넘겨받는다
+    roll_center: float = 0.0         # 손목 Roll 이 돌아가 있을 자리 [도]
+    roll_deadband: float = 20.0      # 가운데에서 이만큼은 손목 혼자 맡는다 [도]
+    roll_tau: float = 2.0            # 넘기는 시정수 [s] (FR3 가 맡는 대역 ~ 1/(2π·tau) Hz 아래)
+    roll_rate: float = 20.0          # FR3 가 넘겨받는 속도 상한 [도/s]
+    roll_acc: float = 40.0           # 그 가속도 상한 [도/s²]
+    roll_fr3_max: float = 90.0       # 노드가 뜬 뒤 J7 이 돌아도 되는 양 [도] (손목 케이블 감김)
+    j7_margin: float = 0.6           # J7 한계까지 이만큼 남으면 그 쪽으로는 안 넘긴다 [rad]
+    governor_min: float = 0.98       # FR3 governor 가 이 아래면 넘기기를 멈춘다
+    wrist_delay: float = 0.02        # 손목 자세 목표 지연 [s]. FR3 팁에 완전히 맞추면 0.055 (L 80.5 ms - 서보 ~30 ms)
+    wrist_tau: float = 0.08          # 손목 자세 목표 1차 지체 [s]. 완전히 맞추면 0.20 (T 210 ms)
+                                     # 실기 2026-11-09: 0.055/0.20 은 각도가 늦게 느껴져 줄였다 (방향이 위치보다 먼저 온다)
+    rate_margin: float = 1.0         # 집게 자세 목표를 손목 궤적 속도의 이 몫까지만 (지연 필터는 속도를 늘리지 않는다)
+    pivot_lead: float = 0.04         # 피벗 보상에 쓸 FR3 자세를 이만큼 앞당겨 예측 [s] (손목 서보 + 창 틱)
+    # 추종 방식
+    follow: str = "button"           # button = 앞 버튼 한 번 -> 계속 추종, hold = 누르는 동안만 (래칫)
+    insert_flip: bool = False        # (map_frame jaw/shaft 에서만) 펜 축 방향 이동을 뒤집는다
+    map_roll: float = 0.0            # (map_frame device) 손 좌우/위아래 -> 기구 쪽 축을 셰프트 둘레로 돌리는 각 [도]
+    # 트로카 기준 작업공간 (FR3 팁 = 펴진 집게 끝 에 건다)
+    trocar_depth: float = 0.15       # 시작할 때 구멍 -> 집게 끝 [m]. trocar_pose 가 없을 때 구멍을 이걸로 잡는다
+    pivot_max: float = 25.0          # 시작 셰프트 축에서 기울 수 있는 각 [도]
+    cannula: float = 0.10            # 캐뉼라(트로카 관)가 구멍에서 안쪽으로 나온 길이 [m] (실측 약 10 cm)
+    cannula_margin: float = 0.005    # Pitch 관절이 관 끝에서 더 나와 있어야 할 여유 [m]
+    depth_min: float | None = None   # 구멍 -> 집게 끝 하한 [m]. None = 시작 깊이 - retreat_max
+    retreat_max: float = 0.015       # 시작 깊이에서 뒤로 뺄 수 있는 양 [m] (2026-11-09: 1.5 cm)
+    depth_max: float = 0.20          # 상한 [m]
+    # 안전 정지 (넘으면 추종을 끊고 그 자리에 선다)
+    stop_pen_jump: float = 0.015     # 한 틱(5 ms) 펜 이동 [m] - 떨어뜨림 / 튐
+    stop_pen_speed: float = 1.0      # 펜 속도 [m/s] (20 ms 거른 값)
+    stop_pen_stale: float = 0.1      # 펜 데이터 나이 [s] (touch_bridge 끊김)
+    stop_fr3_err: float = 0.030      # FR3 팁 명령 - 실측 [m] (못 따라감 / 막힘)
+    stop_over_pivot: float = 10.0    # 피벗 한계를 이만큼 넘는 요청 [도]
+    stop_over_depth: float = 0.03    # 깊이 한계를 이만큼 넘는 요청 [m]
+    stop_governor: float = 0.5       # FR3 governor 가 이 아래 (관절 한계에 강하게 걸림)
+
+
+@dataclass
+class Fr3State:
+    """FR3 실측 (제어기 토픽에서)."""
+    p: np.ndarray                    # 팁 위치 [m]
+    R: np.ndarray                    # 팁 자세 (z = 플랜지 쪽)
+    age: float = 0.0                 # tip_pose 나이 [s]
+    j7: float | None = None          # J7 [rad] (joint_states). 모르면 None -> 롤 안 넘김
+    governor: float | None = None    # posture[4]. 1.0 = 안 깎임
+    w: np.ndarray | None = None      # 팁 각속도 (세계) [rad/s]. tip_pose 차분. 피벗 보상 예측용
+    trocar: np.ndarray | None = None # 구멍 위치 (제어기 trocar_pose). 없으면 시작 팁 + trocar_depth
+
+
+@dataclass
+class Command:
+    """한 틱의 출력."""
+    p_cmd: np.ndarray                # FR3 target_pose (팁 위치)
+    roll_twist: float                # FR3 roll_command.x [rad]
+    roll_hold: bool                  # FR3 roll_command.y (True = 롤 기준 유지/추종)
+    wrist: dict | None               # 손목 축 목표 {Roll, Pitch, Yaw, Grip}. None = 손목 건드리지 않음
+    clutch: bool
+    info: dict
+
+
+# ---- 부품 -------------------------------------------------------------------
+class RotLag:
+    """회전 신호에 e^{-sL} / (1 + sT): L 초 지연 뒤 1차 지체 (측지선 위에서)."""
+
+    def __init__(self, delay: float, tau: float):
+        self.delay, self.tau = max(0.0, delay), max(0.0, tau)
+        self.buf: deque[tuple[float, Rot]] = deque()
+        self.R: Rot | None = None
+        self.t = 0.0
+
+    def reset(self, R: Rot, t: float) -> None:
+        self.buf.clear()
+        self.buf.append((t, R))
+        self.R, self.t = R, t
+
+    def step(self, t: float, R_in: Rot) -> Rot:
+        self.buf.append((t, R_in))
+        while len(self.buf) > 1 and self.buf[1][0] <= t - self.delay:
+            self.buf.popleft()
+        target = self.buf[0][1]                  # delay 초 이상 지난 것 중 가장 최근 (없으면 가장 오래된 것)
+        dt, self.t = max(0.0, t - self.t), t
+        a = 1.0 if self.tau <= 0.0 else 1.0 - math.exp(-dt / self.tau)
+        self.R = Rot.from_matrix((self.R * Rot.from_rotvec(a * (self.R.inv() * target).as_rotvec())).m)
+        return self.R
+
+
+class WristSolver:
+    """집게 세계 자세 -> 손목 각. Roll 은 직전 값 쪽(±360)으로 풀고, 부드러운 한계를 건다."""
+
+    def __init__(self, geom: Geometry):
+        self.geom = geom
+        self.last = {"Roll": 0.0, "Yaw": 0.0}
+
+    def reset(self, q: dict) -> None:
+        self.last = {"Roll": q["Roll"], "Yaw": q["Yaw"]}
+
+    def solve(self, W: Rot, R_tip: np.ndarray, grip: float) -> tuple[dict, dict, list[str]]:
+        """(요청 각 - 한계 전, 낼 각 - 한계 후, 한계 밖 경고)."""
+        ang = tip_angles(self.geom.wrist_rot(W, R_tip))
+        if abs(ang["Pitch"]) > GIMBAL_DEG:          # 분해가 불안정한 자리 - Roll / Yaw 유지
+            ang["Roll"], ang["Yaw"] = self.last["Roll"], self.last["Yaw"]
+        else:
+            ang["Roll"] += 360.0 * round((self.last["Roll"] - ang["Roll"]) / 360.0)
+        self.last = {"Roll": ang["Roll"], "Yaw": ang["Yaw"]}
+
+        out = dict(ang)
+        for a in ("Roll", "Pitch"):
+            out[a] = soft_clip(ang[a], *RANGE[a], SOFT_ZONE_DEG)
+        lo, hi = yaw_interval(grip)
+        if lo > hi:
+            lo, hi = RANGE["Yaw"]
+        out["Yaw"] = soft_clip(ang["Yaw"], lo, hi, SOFT_ZONE_DEG)
+        over = [f"{a} 요청 {ang[a]:+.0f}도 -> {out[a]:+.1f}도"
+                for a, (l, h) in (("Roll", RANGE["Roll"]), ("Pitch", RANGE["Pitch"]), ("Yaw", (lo, hi)))
+                if ang[a] > h + OVER_WARN_DEG or ang[a] < l - OVER_WARN_DEG]
+        return ang, out, over
+
+
+class WristRate:
+    """손목 각 목표의 속도 상한. 창의 궤적(App._trajectory)과 같은 척도 - 가장 많이 도는 모터의 step/s.
+
+    손목이 못 따라갈 회전을 집게 목표에서 미리 깎는다. 그래야 FR3 가 손목이 실제로 갈 자세의
+    레버만 보상한다 (깎지 않으면 손목은 늦고 FR3 는 제때 와서 집게 끝이 그 차이만큼 쓸린다).
+    """
+
+    def __init__(self):
+        self.q: dict | None = None
+
+    def reset(self, q: dict) -> None:
+        self.q = {a: q[a] for a in ("Roll", "Pitch", "Yaw")}
+
+    def step(self, q_des: dict, dt: float, step_s: float) -> tuple[dict, bool]:
+        """(깎은 각, 깎였나)."""
+        if self.q is None:
+            self.reset(q_des)
+        e = [q_des[a] - self.q[a] for a in ("Roll", "Pitch", "Yaw")] + [0.0]
+        far = max(abs(x) * STEP_PER_DEG for x in motor_deg(e))
+        lim = step_s * dt
+        if far <= lim:
+            self.q = {a: q_des[a] for a in ("Roll", "Pitch", "Yaw")}
+            return dict(self.q), False
+        s = lim / far
+        self.q = {a: self.q[a] + s * e[j] for j, a in enumerate(("Roll", "Pitch", "Yaw"))}
+        return dict(self.q), True
+
+
+class RollShare:
+    """셰프트 롤 나눔 (macro-micro). 손목 Roll 이 먼저 전부 맡고, 가운데에서 벗어난 만큼을
+    FR3 J7 이 천천히 넘겨받는다. 손목은 실측 R_tip 으로 풀므로 FR3 가 돈 만큼 저절로 되돌아간다.
+
+    넘기는 속도 = -(손목 Roll - 가운데, 데드밴드 밖 부분) / tau / ROLL_SIGN, 상한 rate / acc.
+    닫힌 고리 (FR3 롤 -> 실측 R_tip -> 손목 Roll -> 넘기는 속도) 의 교차 주파수는 1/(2π·tau)
+    (기본 0.08 Hz) 로 FR3 롤 지연(L 102 + T 125 ms) 보다 훨씬 느리다 -> 위상 여유 80도 이상.
+    """
+
+    def __init__(self, split: Split):
+        self.split = split
+        self.twist = 0.0                         # roll_command.x [rad] (켠 뒤 누적)
+        self.rate = 0.0                          # 지금 넘기는 속도 [rad/s]
+        self.why = ""                            # 넘기지 않는 이유 (표시용)
+
+    def reset(self) -> None:
+        self.twist = 0.0
+        self.rate = 0.0
+
+    def step(self, dt: float, psi: float | None, j7: float | None, j7_ref: float | None,
+             block: str = "") -> float:
+        s = self.split
+        want = 0.0
+        if block:
+            self.why = block
+        elif psi is None or j7 is None or j7_ref is None:
+            self.why = "J7 모름" if j7 is None else "손목 목표 없음"
+        else:
+            e = psi - s.roll_center
+            ex = math.copysign(max(0.0, abs(e) - s.roll_deadband), e)
+            want = math.radians(-ex / max(1e-3, s.roll_tau) / ROLL_SIGN)
+            vmax = math.radians(s.roll_rate)
+            want = max(-vmax, min(vmax, want))
+            dj = want * J7_PER_ROLL                      # J7 이 가는 쪽
+            self.why = "넘기는 중" if want else "가운데 (손목 혼자)"
+            if (dj > 0 and J7_UPPER - j7 < s.j7_margin) or (dj < 0 and j7 - J7_LOWER < s.j7_margin):
+                want, self.why = 0.0, "J7 한계 근처 - 멈춤"
+            elif dj * (j7 - j7_ref) > 0 and abs(j7 - j7_ref) > math.radians(s.roll_fr3_max):
+                want, self.why = 0.0, f"J7 이 시작에서 {s.roll_fr3_max:.0f}도 - 멈춤 (케이블)"
+        step = math.radians(s.roll_acc) * dt
+        self.rate += max(-step, min(step, want - self.rate))
+        self.twist += self.rate * dt
+        return self.twist
+
+
+
+
+def device_map(R_tip: np.ndarray, roll_deg: float = 0.0) -> np.ndarray:
+    """Touch 장치 좌표의 이동 -> 세계(FR3 base) 이동. 장치 축: x = 오른쪽, y = 위, z = 사용자 쪽.
+    기구 쪽: z = 셰프트 뒤쪽(플랜지 쪽, = R_tip z) 이라 손을 앞으로 밀면(-z) 넣기,
+    y = 세계 위(base z)를 셰프트에 수직으로 내린 것, x = y × z (오른쪽). 사람이 셰프트를 따라 앞을 보는 셈.
+    roll_deg 는 좌우/위아래를 셰프트 둘레로 돌린다 (화면과 안 맞을 때)."""
+    z = R_tip[:, 2] / np.linalg.norm(R_tip[:, 2])
+    up = np.array([0.0, 0.0, 1.0])
+    y = up - z * float(up @ z)
+    if np.linalg.norm(y) < 1e-3:                 # 셰프트가 거의 수직이면 base y 를 위로
+        y = np.array([0.0, 1.0, 0.0]) - z * z[1]
+    y /= np.linalg.norm(y)
+    x = np.cross(y, z)
+    return np.column_stack([x, y, z]) @ fe._rz(roll_deg)
+
+
+# ---- 상위 제어기 --------------------------------------------------------------
+class Coordinator:
+    """펜 -> 집게 목표 하나 -> FR3 명령 + 손목 명령. ROS 노드(또는 시뮬)가 매 틱 step() 을 부른다."""
+
+    def __init__(self, geom: Geometry, split: Split, scale: float = 1.0 / 3.0,
+                 map_frame: str = "device", tip_stale: float = 0.2):
+        self.geom, self.split = geom, split
+        self.scale, self.map_frame, self.tip_stale = scale, map_frame, tip_stale
+        self.lag = RotLag(split.wrist_delay, split.wrist_tau)
+        self.ref_solver = WristSolver(geom)      # 펜이 정한 자세 -> 손목 각 (지연 전, 한계/속도 깎기용)
+        self.solver = WristSolver(geom)          # 지연 뒤 자세 -> 손목에 줄 각
+        self.rate = WristRate()
+        self.roll = RollShare(split)
+        self.enabled = False
+        self.clutch = False                      # 지금 추종 중 (button 모드에서는 시작 버튼 뒤 계속 True)
+        self.front_prev = False
+        self.t_toggle = -math.inf                # 마지막으로 앞 버튼이 시작/종료를 바꾼 시각
+        self.quit = False                        # 앞 버튼 두 번째 = 종료 요청
+        self.trip = ""                           # 안전 정지 이유 (켜면 지워진다)
+        self.W0: Rot | None = None               # 묶은 순간의 집게 세계 자세
+        self.W_pen: Rot | None = None            # 펜이 정한 집게 세계 자세 (깎기 전)
+        self.W_des: Rot | None = None            # 집게 목표 = 손목이 낼 수 있게 깎은 것 (지연 전). FR3 레버 보상도 이것
+        self.W_cmd: Rot | None = None            # 손목에 줄 집게 세계 자세 (지연 후)
+        self.R_tip0 = np.eye(3)                  # 묶은 순간의 FR3 팁 자세 (피벗 표시용)
+        self.pen0 = np.eye(3)
+        self.anchor_touch = np.zeros(3)
+        self.anchor_cp = np.zeros(3)             # 묶은 순간의 제어점
+        self.a_map = np.eye(3)
+        self.p_cp: np.ndarray | None = None      # 제어점 목표 (펜이 정한 것)
+        self.p_cmd: np.ndarray | None = None     # FR3 에 보낸 팁 목표
+        self.p_hold: np.ndarray | None = None    # 추종 안 할 때 붙잡는 팁 자리 (한 번 잡고 고정 - 자세 최적화로 밀려도 되돌린다)
+        self.n_ticks = 0                         # 시작 뒤 틱 수 (처음 ROLL_ANCHOR_TICKS 동안 FR3 롤 기준을 새로 잡게 한다)
+        self.grip = 0.0
+        self.wrist_out: dict | None = None       # 마지막 손목 명령
+        self.j7_ref: float | None = None         # 처음 받은 J7 (케이블 상한 기준)
+        self.t_prev: float | None = None
+        self.v_cmd = 0.0                         # FR3 팁 명령 속도 (거른 값) [m/s]
+        self.pen_prev: np.ndarray | None = None
+        self.v_pen = 0.0                         # 펜 속도 (거른 값) [m/s]
+        # 구멍
+        self.p_tip_start: np.ndarray | None = None
+        self.p_rcm: np.ndarray | None = None
+        self.rcm_src = ""
+        self.u_start: np.ndarray | None = None   # 시작 셰프트 축 (구멍 -> 팁)
+        self.depth_start = float("nan")
+        # 깊이 하한: 시작 깊이에서 retreat_max 까지만 뺀다 (시작 깊이를 알면 _trocar 에서 정한다).
+        # 참고: Pitch 관절(가장 뒤 손목 관절)은 FR3 팁보다 -tip_to_pitch 만큼 뒤 -> 관 끝과의 거리 표시용
+        self.depth_min = split.depth_min if split.depth_min is not None else float("nan")
+        self.cannula_floor = split.cannula - geom.tip_to_pitch   # 이보다 얕으면 Pitch 관절이 관 안
+
+    # -- 켜기 / 끄기 (창의 [펜 제어 켜기]) --
+    def enable(self, wrist_q: dict) -> None:
+        """wrist_q = 손목의 지금 목표 {Roll, Pitch, Yaw, Grip}. 여기서 이어간다."""
+        self.enabled = True
+        self.trip = ""
+        self.grip = max(GRIP_MIN, min(GRIP_USER_MAX, wrist_q["Grip"]))
+        self.solver.reset(wrist_q)
+        self.ref_solver.reset(wrist_q)
+        self.rate.reset(wrist_q)
+        self.wrist_out = {a: wrist_q[a] for a in AXES}
+        # 롤 누적각은 지우지 않는다: FR3 롤 기준을 계속 쥐고 있어서, 0 으로 되돌리면 그만큼 거꾸로 돈다
+
+    def disable(self) -> None:
+        self.enabled = False                     # 다음 step 에서 추종을 끊고 그 자리에 선다
+
+    # -- 구멍 --
+    def _trocar(self, fr3: Fr3State) -> None:
+        """구멍 위치와 시작 셰프트 축. 제어기 trocar_pose 가 오면 그걸 쓴다."""
+        if self.p_tip_start is None:
+            self.p_tip_start = fr3.p.copy()
+            R0 = fr3.R
+            self.p_rcm = fr3.p + self.split.trocar_depth * R0[:, 2]        # 팁 z = 플랜지 쪽
+            self.rcm_src = f"추정 (시작 팁 + {self.split.trocar_depth * 100:.1f} cm)"
+        if fr3.trocar is not None and self.rcm_src != "trocar_pose":
+            self.p_rcm = np.asarray(fr3.trocar, dtype=float).copy()
+            self.rcm_src = "trocar_pose"
+        r = self.p_tip_start - self.p_rcm
+        self.depth_start = float(np.linalg.norm(r))
+        self.u_start = r / max(1e-9, self.depth_start)
+        if self.split.depth_min is None:
+            self.depth_min = self.depth_start - self.split.retreat_max
+
+    def _guard(self, p: np.ndarray) -> tuple[np.ndarray, float, float, bool, str]:
+        """FR3 팁 명령을 구멍 기준 원뿔 + 깊이 안으로. (자른 명령, 요청 피벗 각, 요청 깊이, 잘렸나, 크게 넘은 이유)."""
+        s = self.split
+        r = p - self.p_rcm
+        depth = float(np.linalg.norm(r))
+        u = r / max(1e-9, depth)
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, float(u @ self.u_start)))))
+        gross = ""
+        if ang > s.pivot_max + s.stop_over_pivot:
+            gross = f"피벗 요청 {ang:.0f}도 (한계 {s.pivot_max:g})"
+        elif depth < self.depth_min - s.stop_over_depth or depth > s.depth_max + s.stop_over_depth:
+            gross = f"깊이 요청 {depth * 100:.1f} cm (한계 {self.depth_min * 100:.1f}~{s.depth_max * 100:g})"
+        limited = False
+        if ang > s.pivot_max:
+            axis = np.cross(self.u_start, u)
+            n = float(np.linalg.norm(axis))
+            if n > 1e-9:
+                u = Rot.from_rotvec(axis / n * math.radians(s.pivot_max)).m @ self.u_start
+            limited = True
+        dc = max(self.depth_min, min(s.depth_max, depth))
+        limited |= dc != depth
+        return self.p_rcm + u * dc, ang, depth, limited, gross
+
+    # -- 한 틱 --
+    def step(self, now: float, pen_pos: np.ndarray, pen_rot: np.ndarray, front: bool, back: bool,
+             fr3: Fr3State, wrist_q: dict, wrist_speed: float = fe.FOLLOW_STEP_S,
+             pen_age: float = 0.0) -> Command:
+        """wrist_q = 손목 창의 지금 목표, wrist_speed = 창 궤적 속도 상한 [step/s], pen_age = 펜 데이터 나이 [s]."""
+        s = self.split
+        dt = 0.0 if self.t_prev is None else max(0.0, min(0.1, now - self.t_prev))
+        self.t_prev = now
+        R_tip = fr3.R
+        fresh = fr3.age <= self.tip_stale
+        if fr3.j7 is not None and self.j7_ref is None:
+            self.j7_ref = fr3.j7
+        self._trocar(fr3)
+
+        # 펜 속도 / 튐
+        jump = 0.0
+        if self.pen_prev is not None and dt > 0.0:
+            jump = float(np.linalg.norm(pen_pos - self.pen_prev))
+            self.v_pen += min(1.0, dt / 0.02) * (jump / dt - self.v_pen)
+        self.pen_prev = np.array(pen_pos, dtype=float).copy()
+
+        # 추종 시작 / 끝
+        edge = bool(front) and not self.front_prev
+        self.front_prev = bool(front)
+        if s.follow == "hold":
+            pressed = bool(front) and self.enabled
+        elif not self.enabled:
+            pressed = False
+        elif edge and now - self.t_toggle >= TOGGLE_MIN_S:
+            # 앞 버튼 한 번 = 시작, 다시 한 번 = 종료 (Ctrl-C 와 같다: 그 자리에 서고 노드가 복귀 후 끝낸다)
+            if self.clutch:
+                self.quit = True
+                self.enabled = False
+            pressed = not self.clutch
+            self.t_toggle = now
+        else:
+            pressed = self.clutch
+        if pressed and not self.clutch:
+            self.v_pen = 0.0
+            self._engage(now, pen_pos, pen_rot, fr3, wrist_q)
+        elif not pressed and self.clutch:
+            self._release(now)
+        self.clutch = pressed
+
+        # Grip: 뒤 버튼 누르는 동안 열리고, 놓으면 GRIP_CLOSED 로 닫힌다
+        if self.enabled:
+            g_hi = min(GRIP_MAX, GRIP_USER_MAX)
+            target = g_hi if back else GRIP_CLOSED
+            step = GRIP_RATE * dt
+            self.grip += max(-step, min(step, target - self.grip))
+            self.grip = max(GRIP_MIN, min(g_hi, self.grip))
+        else:
+            self.W_des = self.W_pen = None       # 꺼져 있으면 손목은 관절 그대로 (보상도 안 함)
+
+        # 기준: 펜 -> 집게 목표. 자세는 손목이 낼 수 있는 만큼(한계, 속도)으로 먼저 깎는다
+        p_prev = self.p_cmd
+        req_raw, over, limited = None, [], False
+        ang_req, depth_req, ws_limited, gross = float("nan"), float("nan"), False, ""
+        if self.clutch:
+            rel = fe.PEN_TO_TIP * Rot(self.pen0.T @ pen_rot) * fe.PEN_TO_TIP.inv()
+            if fe.ANGLE_GAIN != 1.0:
+                rel = Rot.from_rotvec(rel.as_rotvec() * fe.ANGLE_GAIN)
+            self.W_pen = self.W0 * rel
+            req_raw, q_ref, over = self.ref_solver.solve(self.W_pen, R_tip, self.grip)
+            q_ref, limited = self.rate.step(q_ref, dt, s.rate_margin * wrist_speed)
+            self.W_des = self.geom.jaw(R_tip, q_ref)
+            d = np.asarray(pen_pos, dtype=float) - self.anchor_touch
+            if s.insert_flip and self.map_frame != "device":   # 펜 축(묶은 순간) 방향 성분만 뒤집는다
+                ax = self.pen0[:, 2]
+                d = d - 2.0 * float(d @ ax) * ax
+            self.p_cp = self.anchor_cp + self.scale * (self.a_map @ d)
+            # 제어점 목표에서 (FR3 팁 -> 제어점) 을 뺀다. 오프셋은 지연 전 자세로: FR3 가 이 명령을
+            # 자기 지연만큼 늦게 따라가고, 손목도 같은 만큼 늦게 그 자세에 가므로 끝점이 맞는다.
+            p_want = self.p_cp - self.geom.offset(self.W_des, R_tip, s.rot_center)
+            self.p_cmd, ang_req, depth_req, ws_limited, gross = self._guard(p_want)
+            self.p_hold = None                   # 추종이 끝나면 그때 실제 자리를 새로 잡는다 (옛 자리로 돌아가지 않게)
+        else:
+            # 추종 안 하면 팁이 그때 있던 자리에 선다. 매 틱 실측을 다시 목표로 삼으면 제어기의 자세 최적화
+            # (널스페이스) 로 밀린 만큼이 그대로 굳어서 기구가 조금씩 흘러간다 (2026-11-09 실기: 4 초에 3.7 mm).
+            self.p_cp = None
+            if self.p_hold is None:
+                self.p_hold = fr3.p.copy()
+            self.p_cmd = self.p_hold.copy()
+        if p_prev is not None and dt > 0.0:
+            v = float(np.linalg.norm(self.p_cmd - p_prev)) / dt
+            self.v_cmd += min(1.0, dt / 0.1) * (v - self.v_cmd)
+
+        # 안전 정지: 크게 넘으면 추종을 끊는다 (이번 틱부터 그 자리에 선다)
+        if self.clutch:
+            why = ""
+            if pen_age > s.stop_pen_stale:
+                why = f"펜 데이터 끊김 ({pen_age:.2f} 초)"
+            elif jump > s.stop_pen_jump:
+                why = f"펜이 한 틱에 {jump * 1e3:.0f} mm 튐"
+            elif self.v_pen > s.stop_pen_speed:
+                why = f"펜 속도 {self.v_pen:.2f} m/s"
+            elif not fresh:
+                why = f"tip_pose 끊김 ({fr3.age:.2f} 초)"
+            elif float(np.linalg.norm(p_prev - fr3.p)) > s.stop_fr3_err if p_prev is not None else False:
+                why = f"FR3 가 명령을 못 따라감 ({np.linalg.norm(p_prev - fr3.p) * 1e3:.0f} mm)"
+            elif gross:
+                why = gross
+            elif fr3.governor is not None and fr3.governor < s.stop_governor:
+                why = f"FR3 관절 한계 governor {fr3.governor:.2f}"
+            if why:
+                self.trip = why
+                self.enabled = False
+                self._release(now)
+                self.clutch = False
+                self.p_hold = fr3.p.copy()
+                self.p_cmd = self.p_hold.copy()
+                self.W_des = self.W_pen = None
+
+        # 시간 맞춤 -> 손목. 피벗 보상은 지연시키지 않고, 손목이 늦는 만큼 FR3 자세를 앞당겨 본다
+        self.W_cmd = None if self.W_des is None else self.lag.step(now, self.W_des)
+        R_use = R_tip
+        if fr3.w is not None and s.pivot_lead > 0.0:
+            R_use = Rot.from_rotvec(np.asarray(fr3.w) * s.pivot_lead).m @ R_tip
+        wrist, req = None, None
+        if not self.enabled:
+            state = f"안전 정지: {self.trip}" if self.trip else "꺼짐"
+        else:
+            hold = self.wrist_out or wrist_q
+            if self.W_cmd is None:
+                state = ("시작 대기 - 앞 버튼을 누르면 그 순간부터 계속 추종" if s.follow == "button"
+                         else "손목 관절 유지 (앞 버튼 대기)")
+                wrist = {"Roll": hold["Roll"], "Pitch": hold["Pitch"], "Yaw": hold["Yaw"]}
+            elif not fresh:
+                state = f"tip_pose 끊김 ({fr3.age:.1f} 초) - 손목 정지"
+                wrist = {"Roll": hold["Roll"], "Pitch": hold["Pitch"], "Yaw": hold["Yaw"]}
+            else:
+                state = ("추종 중" if self.clutch else
+                         "멈춤 - 앞 버튼을 누르면 그 순간을 새 원점으로 다시 추종" if s.follow == "button" else
+                         "공간 자세 유지 중")
+                req, wrist, _ = self.solver.solve(self.W_cmd, R_use, self.grip)
+            wrist["Grip"] = self.grip
+            self.wrist_out = dict(wrist)
+
+        # 셰프트 롤 나눔 -> FR3 롤. 입력은 손목 Roll 요청 (한계 전 - 한계에 닿아도 FR3 가 넘겨받게)
+        # FR3 롤 기준은 처음부터 계속 쥔다 (추종 안 할 때도 롤이 흘러가지 않게). 시작 직후 몇 틱은 놓아서
+        # 제어기가 지금 롤에서 기준을 새로 잡게 한다 - 지난 실행이 남긴 누적각과 이번 0 의 차이만큼 돌지 않도록.
+        self.n_ticks += 1
+        psi = (req_raw or req or {}).get("Roll")
+        block = ""
+        if not s.roll_share:
+            block = "꺼짐"
+        elif not self.enabled:
+            block = "펜 제어 꺼짐"
+        elif not fresh:
+            block = "tip_pose 끊김"
+        elif fr3.governor is not None and fr3.governor < s.governor_min:
+            block = f"governor {fr3.governor:.2f} - 멈춤"
+        if self.n_ticks <= ROLL_ANCHOR_TICKS:
+            self.roll.reset()
+            twist, hold_roll = 0.0, False
+        else:
+            twist, hold_roll = self.roll.step(dt, psi, fr3.j7, self.j7_ref, block), True
+
+        tip_depth = float(np.linalg.norm(fr3.p - self.p_rcm))
+        tip_ang = math.degrees(math.acos(max(-1.0, min(1.0, float(
+            (fr3.p - self.p_rcm) @ self.u_start) / max(1e-9, tip_depth)))))
+        info = {
+            "state": state, "trip": self.trip, "quit": self.quit, "req": req, "req_raw": req_raw, "over": over,
+            "rate_limited": limited, "p_cp": self.p_cp,
+            "pivot_deg": math.degrees(float(np.linalg.norm(Rot(R_tip.T @ self.R_tip0).as_rotvec()))),
+            "roll_rate": self.roll.rate, "roll_why": self.roll.why,
+            "j7_moved": None if fr3.j7 is None or self.j7_ref is None else fr3.j7 - self.j7_ref,
+            "fr3_err": float(np.linalg.norm(self.p_cmd - fr3.p)), "v_cmd": self.v_cmd, "v_pen": self.v_pen,
+            "ws_limited": ws_limited, "pivot_req": ang_req, "depth_req": depth_req,
+            "tip_depth": tip_depth, "tip_pivot": tip_ang, "depth_start": self.depth_start, "rcm_src": self.rcm_src,
+        }
+        return Command(self.p_cmd.copy(), twist, hold_roll, wrist, self.clutch, info)
+
+    def _engage(self, now: float, pen_pos, pen_rot, fr3: Fr3State, wrist_q: dict) -> None:
+        """묶기: 이 순간의 펜 위치/자세 = 이 순간의 집게 끝 위치/자세 (둘 다 원점). FR3 앵커는
+        (touch_teleop 처럼) 실측이 아니라 직전 명령 위에. 집게 자세는 손목의 지금 목표에서 이어간다."""
+        q = self.wrist_out or wrist_q
+        self.W0 = self.geom.jaw(fr3.R, q)
+        self.R_tip0 = fr3.R.copy()
+        self.pen0 = np.array(pen_rot, dtype=float).copy()
+        self.anchor_touch = np.array(pen_pos, dtype=float).copy()
+        base = (self.p_cmd if self.p_cmd is not None else fr3.p).copy()
+        self.anchor_cp = base + self.geom.offset(self.W0, fr3.R, self.split.rot_center)
+        if self.map_frame == "device":
+            self.a_map = device_map(fr3.R, self.split.map_roll)
+        else:                                    # 예전: 펜 몸통 기준 (펜을 어떻게 쥐었는지에 따라 바뀐다)
+            self.a_map = self.W0.m @ self.pen0.T if self.map_frame == "jaw" else fr3.R @ self.pen0.T
+        self.W_des = self.W_pen = self.W0
+        self.ref_solver.reset(q)
+        self.rate.reset(q)
+        self.lag.reset(self.W0, now)
+
+    def _release(self, now: float) -> None:
+        """끊기: 손목도 지금 내고 있는 자세에서 선다 (지연 버퍼에 남은 움직임을 버린다 - FR3 와 같은 규칙)."""
+        if self.W_des is not None and self.lag.R is not None:
+            self.W_des = self.W_pen = self.lag.R
+            self.lag.reset(self.W_des, now)
