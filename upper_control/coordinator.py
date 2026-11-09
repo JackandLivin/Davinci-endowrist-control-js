@@ -57,10 +57,14 @@ import numpy as np
 
 import os as _os
 import sys as _sys
-# 손목 제어기 (이 폴더의 상위 = Endowrist 저장소) 의 모듈을 쓴다: fr3_endowrist, new_axis_slider
-_ENDOWRIST = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..")
-if _ENDOWRIST not in _sys.path:
-    _sys.path.insert(0, _os.path.normpath(_ENDOWRIST))
+# 손목 제어기 (Endowrist 저장소) 의 모듈을 쓴다: fr3_endowrist, new_axis_slider.
+# 이 폴더는 Endowrist 저장소 안 upper_control/ 이고, ~/Endowrist/Rosota-Upper-Control 은 그 바로가기다.
+_HERE = _os.path.dirname(_os.path.realpath(__file__))
+for _c in (_os.path.join(_HERE, ".."), _os.path.join(_HERE, "..", "Endowrist")):
+    if _os.path.exists(_os.path.join(_c, "fr3_endowrist.py")):
+        if _os.path.normpath(_c) not in _sys.path:
+            _sys.path.insert(0, _os.path.normpath(_c))
+        break
 import fr3_endowrist as fe
 from fr3_endowrist import (GIMBAL_DEG, GRIP_CLOSED, GRIP_RATE, GRIP_USER_MAX, OVER_WARN_DEG,
                            SOFT_ZONE_DEG, Rot, soft_clip, tip_angles, tip_rot)

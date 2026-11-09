@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FR3 오른팔 + 관절속도 제어기 (이번 세션: 구멍 15 cm). ../run_fr3_right.sh 와 같고 설정 파일만 다르다:
+# FR3 오른팔 + 관절속도 제어기 (이번 세션: 구멍 15 cm). ../Endowrist/run_fr3_right.sh 와 같고 설정 파일만 다르다:
 #   config/laparo_joint_teleop_15cm.yaml = 원본 laparo_joint_teleop.yaml 에서 trocar_depth 0.10 -> 0.15.
 # 띄우기 전에: 집게 끝을 구멍에서 15 cm 넣고 손목을 곧게 편다 (Pitch / Yaw 0). 제어기는 켜지는 순간의
 # 팁 + 15 cm 를 구멍(RCM) 으로 잡는다. 로그의 min joint margin >= 0.35 확인.

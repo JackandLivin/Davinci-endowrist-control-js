@@ -27,7 +27,7 @@
     집게 끝을 구멍에서 15 cm 넣고, 손목은 곧게 편다 (Pitch / Yaw 0). 제어기는 ./run_fr3_right_15cm.sh 로
     (trocar_depth 0.15). 창에 '시작 깊이' 가 15 cm 로 나오는지 볼 것.
 
-run_teleop_right.sh(touch_teleop_node), fr3_endowrist.py, ../run_endowrist_right.sh 와 같이 띄우지 말 것
+run_teleop_right.sh(touch_teleop_node), fr3_endowrist.py, ../Endowrist/run_endowrist_right.sh 와 같이 띄우지 말 것
 (띄우면 시작할 때 '다른 노드가 이미 이 팔을 몬다' 로 거부한다).
 
 기록
@@ -43,10 +43,14 @@ from __future__ import annotations
 
 import os as _os
 import sys as _sys
-# 손목 제어기 (이 폴더의 상위 = Endowrist 저장소) 의 모듈을 쓴다: fr3_endowrist, new_axis_slider
-_ENDOWRIST = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..")
-if _ENDOWRIST not in _sys.path:
-    _sys.path.insert(0, _os.path.normpath(_ENDOWRIST))
+# 손목 제어기 (Endowrist 저장소) 의 모듈을 쓴다: fr3_endowrist, new_axis_slider.
+# 이 폴더는 Endowrist 저장소 안 upper_control/ 이고, ~/Endowrist/Rosota-Upper-Control 은 그 바로가기다.
+_HERE = _os.path.dirname(_os.path.realpath(__file__))
+for _c in (_os.path.join(_HERE, ".."), _os.path.join(_HERE, "..", "Endowrist")):
+    if _os.path.exists(_os.path.join(_c, "fr3_endowrist.py")):
+        if _os.path.normpath(_c) not in _sys.path:
+            _sys.path.insert(0, _os.path.normpath(_c))
+        break
 import fr3_endowrist as fe              # tkinter 가 없으면 여기서 시스템 파이썬으로 다시 실행된다
 
 import argparse

@@ -1,7 +1,7 @@
 # Rosota-Upper-Control — 상위 제어기 (프로토타입)
 
 Touch X 펜 하나 → **집게 목표 하나** → FR3 오른팔(위치) + 엔도리스트 손목(방향)으로 나눠 보낸다.
-하위 제어기 코드(`~/Rosota-FR3-Control`, 손목 제어기 `../` (Endowrist))는 고치지 않는다.
+하위 제어기 코드(`~/Rosota-FR3-Control`, 손목 제어기 `../Endowrist`)는 고치지 않는다.
 기구: da Vinci S **Maryland Bipolar Forceps 420172**.
 
 ```
@@ -18,6 +18,8 @@ Touch X 펜 하나 → **집게 목표 하나** → FR3 오른팔(위치) + 엔�
 | `run_fr3_right_15cm.sh`, `config/laparo_joint_teleop_15cm.yaml` | FR3 제어기 실행 (원본 설정에서 `trocar_depth` 만 0.10 → 0.15) |
 | `PROGRESS_2026-11-09.md` | 오늘 작업 기록과 겪은 문제 |
 
+위치: 실제 파일은 Endowrist 저장소 안 `upper_control/` (GitHub Rosota-Research/Endowrist). `~/Endowrist/Rosota-Upper-Control` 은 그 폴더의 바로가기(심볼릭 링크)라 어느 경로로 실행해도 같다.
+
 ## 실행
 
 시작 전: Desk 정지 해제 → Activate FCI. 팔은 권장 자세 근처 (J5 ≈ 0, J7 ≈ −2.1). 집게 끝을 구멍에서 **15 cm**,
@@ -27,9 +29,9 @@ Touch X 펜 하나 → **집게 목표 하나** → FR3 오른팔(위치) + 엔�
 # 터미널 1 — Touch X
 ~/Rosota-Simulator/touch_bridge --shm touch_bridge_right
 # 터미널 2 — FR3 제어기 (구멍 15 cm). min joint margin >= 0.35, CRAMPED 경고 없어야 함
-~/Endowrist/Endowrist/upper_control/run_fr3_right_15cm.sh 2>&1 | tee ~/fr3_log.txt
+~/Endowrist/Rosota-Upper-Control/run_fr3_right_15cm.sh 2>&1 | tee ~/fr3_log.txt
 # 터미널 3 — 상위 제어기
-~/Endowrist/Endowrist/upper_control/run_upper_right.sh
+~/Endowrist/Rosota-Upper-Control/run_upper_right.sh
 ```
 
 창에서: [현재 자리에서 토크 ON] → [펜 제어 켜기 (F2)] → '시작 깊이 15.0 cm' 확인.
