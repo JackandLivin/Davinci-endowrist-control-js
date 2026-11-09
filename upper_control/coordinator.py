@@ -7,8 +7,11 @@ coord_sim.py 가 가짜 FR3 + 가짜 손목으로 시험한다.
     [펜 제어 켜기] 뒤 앞 버튼을 한 번 누르면 그 순간의 펜 위치/자세와 집게 끝 위치/자세를 원점으로 묶고,
     그때부터 버튼과 상관없이 펜의 상대 움직임(위치 x 배율, 자세 1:1)을 계속 따라간다. 뒤 버튼 = Jaw 벌림.
     앞 버튼을 한 번 더 누르면 종료 (Ctrl-C 와 같다).
-    위치는 Touch 장치 기준 (map_frame device): 손 오른쪽/위/앞(장치 반대쪽) = 기구 오른쪽/위/넣기.
-    펜을 어떻게 쥐었든 같다. 기구 쪽 '앞' = 누른 순간의 셰프트 방향, '위' = 세계 위쪽을 셰프트에 수직으로. (--follow hold = 예전처럼 앞 버튼 누르는 동안만, 래칫)
+    위치는 FR3 베이스(지면) 고정 기준 (map_frame base): 누른 순간 펜 위치 = 집게 끝 위치 (원점), 그 뒤
+    Touch 이동을 베이스 축으로 그대로 옮긴다 - Touch -z(손 앞) = 베이스 +x, +y(위) = +z, +x(오른쪽) = -y.
+    엔드이펙터 자세, 펜 쥔 방향과 무관.
+    회전: 누른 순간 펜 자세 = 집게 자세, 그 뒤 펜이 (펜 몸통 기준으로) 돈 만큼 집게도 돈다 (상대).
+    (--follow hold = 예전처럼 앞 버튼 누르는 동안만, 래칫)
 
 트로카 (구멍) 기준 제한 - FR3 팁 명령에 건다
     구멍 = 제어기 trocar_pose (없으면 시작 팁 + --trocar-depth). FR3 팁 = 펴진 집게 끝.
@@ -317,6 +320,13 @@ class RollShare:
 
 
 
+# Touch 장치 축 -> FR3 베이스 축 (고정). 열 = Touch x(오른쪽), y(위), z(사용자 쪽) 가 가는 베이스 방향.
+# Touch -z (손 앞) = 베이스 +x, Touch +y (위) = 베이스 +z, Touch +x (오른쪽) = 베이스 -y. (2026-11-09 요청)
+BASE_MAP = np.array([[0.0, 0.0, -1.0],
+                     [-1.0, 0.0, 0.0],
+                     [0.0, 1.0, 0.0]])
+
+
 def device_map(R_tip: np.ndarray, roll_deg: float = 0.0) -> np.ndarray:
     """Touch 장치 좌표의 이동 -> 세계(FR3 base) 이동. 장치 축: x = 오른쪽, y = 위, z = 사용자 쪽.
     기구 쪽: z = 셰프트 뒤쪽(플랜지 쪽, = R_tip z) 이라 손을 앞으로 밀면(-z) 넣기,
@@ -337,7 +347,7 @@ class Coordinator:
     """펜 -> 집게 목표 하나 -> FR3 명령 + 손목 명령. ROS 노드(또는 시뮬)가 매 틱 step() 을 부른다."""
 
     def __init__(self, geom: Geometry, split: Split, scale: float = 1.0 / 3.0,
-                 map_frame: str = "device", tip_stale: float = 0.2):
+                 map_frame: str = "base", tip_stale: float = 0.2):
         self.geom, self.split = geom, split
         self.scale, self.map_frame, self.tip_stale = scale, map_frame, tip_stale
         self.lag = RotLag(split.wrist_delay, split.wrist_tau)
@@ -620,7 +630,9 @@ class Coordinator:
         self.anchor_touch = np.array(pen_pos, dtype=float).copy()
         base = (self.p_cmd if self.p_cmd is not None else fr3.p).copy()
         self.anchor_cp = base + self.geom.offset(self.W0, fr3.R, self.split.rot_center)
-        if self.map_frame == "device":
+        if self.map_frame == "base":             # 베이스(지면) 고정: 엔드이펙터 자세와 무관
+            self.a_map = BASE_MAP.copy()
+        elif self.map_frame == "device":         # 누른 순간 셰프트 기준 (이전 기본)
             self.a_map = device_map(fr3.R, self.split.map_roll)
         else:                                    # 예전: 펜 몸통 기준 (펜을 어떻게 쥐었는지에 따라 바뀐다)
             self.a_map = self.W0.m @ self.pen0.T if self.map_frame == "jaw" else fr3.R @ self.pen0.T

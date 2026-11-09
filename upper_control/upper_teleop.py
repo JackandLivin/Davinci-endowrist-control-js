@@ -20,7 +20,8 @@
     [펜 제어 켜기] -> 앞(검은) 버튼을 한 번 누른다 -> 그 순간 펜 위치/자세 = 집게 끝 위치/자세 (원점).
     그 뒤로는 버튼과 상관없이 펜의 상대 움직임을 계속 따라간다. 뒤(흰) 버튼 누르는 동안 Jaw 벌림.
     앞 버튼을 한 번 더 누르면 종료 (Ctrl-C 와 같다: 손목 원점 -> FR3 복귀 -> 끝남).
-    위치는 Touch 장치 기준: 손 오른쪽/위 = 기구 오른쪽/위, 손을 앞으로(장치 반대쪽) = 넣기. 펜 쥔 방향과 무관.
+    위치는 FR3 베이스(지면) 고정 기준: Touch -z(손 앞) = 베이스 +x, +y(위) = +z, +x(오른쪽) = -y.
+    회전은 누른 순간 펜 자세 = 집게 자세에서 펜이 돈 만큼 (상대).
     안전 정지가 걸리면 그 자리에 서고 펜 제어가 꺼진다 -> 원인을 보고 다시 켠 뒤 앞 버튼.
 
 시작 조건 (FR3 제어기를 띄우기 전에)
@@ -456,9 +457,9 @@ def main() -> None:
     ap.add_argument("--scale", type=float, default=1.0 / 3.0, help="펜 -> 집게 끝 이동 배율 (기본 1/3, 모든 방향)")
     ap.add_argument("--map-roll", type=float, default=0.0,
                     help="손 좌우/위아래 -> 기구 축을 셰프트 둘레로 돌리는 각 [도] (화면 좌우가 안 맞을 때 90 / -90 / 180)")
-    ap.add_argument("--map-frame", choices=("device", "jaw", "shaft"), default="device",
-                    help="펜 위치 매핑 기준. device = Touch 장치 기준 (손 오른쪽 = 기구 오른쪽, 손 앞 = 넣기, 기본), "
-                         "jaw / shaft = 예전 펜 몸통 기준 (펜을 쥔 방향에 따라 바뀐다)")
+    ap.add_argument("--map-frame", choices=("base", "device", "jaw", "shaft"), default="base",
+                    help="펜 위치 매핑 기준. base = FR3 베이스(지면) 고정 (Touch -z = 베이스 +x, +y = +z, +x = -y, 기본), "
+                         "device = 누른 순간 셰프트 기준, jaw / shaft = 펜 몸통 기준 (예전)")
     gd = Geometry()
     g = ap.add_argument_group("기하 (da Vinci S Maryland Bipolar Forceps 420172)")
     g.add_argument("--mount-roll", type=float, default=0.0, help="FR3 팁 좌표계 -> 손목 좌표계, 셰프트 축 둘레 각 [도]")
