@@ -150,6 +150,42 @@ class CsvLog:
             pass
 
 
+class ServoLog:
+    """서보 통신 기록 (CSV 옆 _servo.csv). 폴링 한 번 = 'P' 줄 (요청/응답 시각, 모터 ID, 위치 step, 부하),
+    sync_move 한 번 = 'M' 줄 (보낸 시각, step x4). 시각은 time.monotonic() - CSV 의 t 와 같은 기준.
+    창의 meas_* 열은 모터마다 25 Hz 로 읽은 값을 창 틱에 넘긴 것이라 수십 ms 묵는다. 레이턴시는 이걸로 본다."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.fh = open(path, "w", buffering=1 << 16)
+        self.fh.write("kind,t0,t1,id,a,b,c,d\n")
+
+    def wrap(self, bus) -> None:
+        pos_load, sync_move, fh = bus.pos_load, bus.sync_move, self.fh
+
+        def logged_pos_load(mid):
+            t0 = time.monotonic()
+            r = pos_load(mid)
+            t1 = time.monotonic()
+            if r is not None and not fh.closed:
+                fh.write(f"P,{t0!r},{t1!r},{mid},{r[0]},{r[1]},,\n")
+            return r
+
+        def logged_sync_move(ids, positions, speed, acc):
+            t0 = time.monotonic()
+            sync_move(ids, positions, speed, acc)
+            if not fh.closed:
+                fh.write(f"M,{t0!r},{time.monotonic()!r},," + ",".join(str(int(p)) for p in positions) + "\n")
+
+        bus.pos_load, bus.sync_move = logged_pos_load, logged_sync_move
+
+    def close(self) -> None:
+        try:
+            self.fh.close()
+        except Exception:
+            pass
+
+
 # ---- ROS 노드: 입출력 + 상위 제어기 ------------------------------------------------
 class EndowristTeleop(tt.TouchTeleop):
     """매 틱: 펜 + FR3 실측 -> Coordinator.step() -> FR3 토픽 발행, 손목 명령은 창이 가져간다."""
@@ -328,6 +364,12 @@ class TeleopApp(PenApp):
         self.info: dict = {}
         super().__init__(root, pen, pen_note)
         root.title("Touch X -> 상위 제어기 -> FR3 + 엔도리스트 (Linux)")
+
+    def _connect(self) -> None:
+        super()._connect()
+        slog = getattr(self.node, "servo_log", None)
+        if self.bus is not None and slog is not None:
+            slog.wrap(self.bus)                  # 폴링 / 명령을 시각과 함께 남긴다 (동작은 그대로)
 
     # -- 켜기 / 끄기: FR3 도 같이 --
     def _pen_arm(self) -> None:
@@ -538,6 +580,7 @@ def main() -> None:
         path = (os.path.join(LOG_DIR, time.strftime("coord_%Y%m%d_%H%M%S.csv")) if opt.log == "auto"
                 else os.path.expanduser(opt.log))
         log = CsvLog(path)
+    servo_log = ServoLog(log.path[:-4] + "_servo.csv") if log is not None else None
 
     ns = f"/{ARM}/{CONTROLLER}"
     targs = SimpleNamespace(                     # touch_teleop_node --arm right --roll-scale 0 과 같은 값
@@ -551,6 +594,7 @@ def main() -> None:
 
     rclpy.init()
     node = EndowristTeleop(targs, opt, coord, log)
+    node.servo_log = servo_log
     stop = {"now": False}
 
     def on_signal(_signum, _frame):
@@ -576,6 +620,8 @@ def main() -> None:
         rclpy.shutdown()
         if log is not None:
             log.close()
+        if servo_log is not None:
+            servo_log.close()
         return
     node.blocked = False
     node.get_logger().info(
@@ -636,6 +682,9 @@ def main() -> None:
             if log is not None:
                 log.close()
                 print(f"기록: {log.path}")
+            if servo_log is not None:
+                servo_log.close()
+                print(f"서보 기록: {servo_log.path}")
 
 
 if __name__ == "__main__":
