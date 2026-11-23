@@ -11,8 +11,9 @@
     모터2  셰프트     = -0.63 x Roll
     모터3  왼쪽 Jaw   = 1.24 x Yaw - 0.55 x Grip - 0.66 x Pitch
     모터4  오른쪽 Jaw = 1.25 x Yaw + 0.55 x Grip - 0.71 x Pitch
-원점 / 행렬 / 한계는 new_axis_calib.py 로 잰 값이다. 근거와 원자료는 CALIBRATION.md.
-다시 calibration 하면 아래 ORIGINS, MATRIX, MOTOR_LIMIT 만 고치면 된다.
+(위 숫자는 오른팔 값.) 원점 / 행렬 / 한계는 팔별로 arm_right.py / arm_left.py 에 있고
+new_axis_calib.py --arm <팔> 가 그 파일을 고쳐 쓴다. 근거와 원자료는 CALIBRATION.md.
+    py -3 new_axis_slider.py --arm left      (기본은 right)
 
 한계 (resolve)
     Roll, Pitch  자기 모터 한계 안으로 자른다.
@@ -64,13 +65,15 @@ import serial
 from serial.tools import list_ports
 
 # ---- 통신 / 모터 (5wire 와 같은 값) --------------------------------------
-LINUX_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D048071-if00"   # Linux 의 엔도리스트 보드 (시리얼 번호 고정)
-PORT = "COM3" if os.name == "nt" else LINUX_PORT   # 다른 파일이 import 해도 같은 값을 쓴다
+# 팔(--arm right|left, 기본 right)별 포트 / ORIGINS / MATRIX / MOTOR_LIMIT 은 arm_right.py, arm_left.py.
+import arm_config
+ARM = arm_config.ARM
+PORT = arm_config.PORT             # 오른팔 COM3, 왼팔 COM4 (Windows). 다른 파일이 import 해도 같은 값을 쓴다
 BAUD = 1000000
-MOTOR_IDS = [1, 2, 3, 4]
+MOTOR_IDS = [1, 2, 3, 4]           # 양팔 같음
 MOTOR_NAMES = ["Pitch", "셰프트", "왼쪽 Jaw", "오른쪽 Jaw"]
 
-ORIGINS = [2025, 2075, 2124, 2126]   # 모터 0도 자리 [step] (new_motor_slider.py 와 같은 값)
+ORIGINS = arm_config.ORIGINS       # 모터 0도 자리 [step]
 DEG_PER_STEP = 360.0 / 4096
 STEP_PER_DEG = 4096 / 360.0
 
@@ -93,19 +96,12 @@ POLLS_PER_TICK = 2
 # ---- 축 / 행렬 / 한계 ------------------------------------------------------
 AXES = ["Roll", "Pitch", "Yaw", "Grip"]
 
-# new_axis_calib.py 로 잰 값 (calib_axis.json). ID1 의 Yaw 열은 노이즈라 0 으로 둔다.
-#            Roll      Pitch     Yaw       Grip
-MATRIX = [[ +0.0000,  -1.0428,  +0.0000,  +0.0000],     # 모터1 Pitch
-          [ -0.6345,  +0.0000,  +0.0000,  +0.0000],     # 모터2 셰프트
-          [ +0.0000,  -0.6887,  +1.2360,  -0.4568],     # 모터3 왼쪽 Jaw
-          [ +0.0000,  -0.7169,  +1.2527,  +0.4252]]     # 모터4 오른쪽 Jaw
+# new_axis_calib.py 로 잰 값 (calib_axis_<arm>.json -> arm_<arm>.py). 모터 각도[도] = MATRIX x 축.
+MATRIX = arm_config.MATRIX
 
-# 한계 점에서 잰 모터 변위 [도, 원점 기준] (최소, 최대). CALIBRATION.md 의 표 3.
+# 한계 점에서 잰 모터 변위 [도, 원점 기준] (최소, 최대).
 # 모터 3, 4 는 Pitch 보간 몫을 뺀 Yaw/Grip 몫이다 (Pitch 0 에서 잰 값).
-MOTOR_LIMIT = [(-74.8, 71.2),     # 모터1 Pitch <- Pitch +-70 한계 점
-               (-112.3, 116.1),     # 모터2 셰프트 <- Roll +-180 한계 점
-               (-117.3, 117.5),     # 모터3 왼쪽 Jaw <- Yaw +-95 한계 점
-               (-121.6, 116.4)]     # 모터4 오른쪽 Jaw <- Yaw +-95 한계 점
+MOTOR_LIMIT = arm_config.MOTOR_LIMIT
 LIMIT_MARGIN_DEG = 2.0         # 한계 점 그 자리(기구 끝)는 밀지 않게 이만큼 안쪽을 쓴다
 GRIP_MAX = 180.0               # Grip 한계 점 (0 = 닫힘)
 GRIP_MIN = -10.0               # 0 아래로 더 닫는 양 (집게를 꽉 닫을 때)
@@ -333,7 +329,7 @@ Roll=0 Pitch=0 Yaw=0 Grip=0
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("[NEW] 축 슬라이더 (Roll / Pitch / Yaw / Grip)")
+        root.title(f"[NEW] 축 슬라이더 (Roll / Pitch / Yaw / Grip) - {ARM} arm, {PORT}")
         self.bus: Bus | None = None
         self.alive = [False] * 4
         self.torque = [False] * 4
@@ -737,7 +733,8 @@ class App:
 
 
 def main() -> None:
-    """py -3 new_axis_slider.py              (Windows, COM3)
+    """py -3 new_axis_slider.py                 (오른팔, Windows COM3)
+    py -3 new_axis_slider.py --arm left      (왼팔, Windows COM4)
     python3 new_axis_slider.py --port /dev/ttyUSB0   (Linux)"""
     global PORT
     import argparse

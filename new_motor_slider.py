@@ -1,6 +1,7 @@
 """[NEW] new_motor_slider.py  -  모터별 각도 슬라이더 (단독 실행, 파일 하나)
 
-    py -3 new_motor_slider.py
+    py -3 new_motor_slider.py               (오른팔, COM3)
+    py -3 new_motor_slider.py --arm left    (왼팔, COM4)
 
 - 슬라이더 -180 ~ +180 도.  0 도 = 180도 정렬 자리 (step 2048).
 - 켜면 토크는 꺼진 채로 시작한다. 와이어가 걸려 있어도 튀지 않는다.
@@ -34,7 +35,9 @@ import serial
 from serial.tools import list_ports
 
 # ---- 설정 (5wire 와 같은 값) -------------------------------------------
-PORT = "COM3" if os.name == "nt" else "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D048071-if00"
+import arm_config                     # --arm right|left (기본 right). 값은 arm_right.py / arm_left.py
+ARM = arm_config.ARM
+PORT = arm_config.PORT                # 오른팔 COM3, 왼팔 COM4 (Windows)
 BAUD = 1000000
 MOTORS = [(1, "Pitch"), (2, "셰프트 회전"), (3, "왼쪽 Jaw"), (4, "오른쪽 Jaw")]
 
@@ -59,7 +62,7 @@ R_ACC, R_TORQUE, R_LIMIT, R_POS, R_TEMP = 41, 40, 48, 56, 63
 DEG_PER_STEP = 360.0 / STEPS_PER_REV
 
 
-ORIGINS = [2025, 2075, 2124, 2126]   # MOTORS 순서대로 0도 자리 (new_axis_slider.py 와 같은 값)
+ORIGINS = arm_config.ORIGINS          # MOTORS 순서대로 0도 자리 (new_axis_slider.py 와 같은 값)
 
 
 def deg_to_step(i: int, deg: float) -> int:
@@ -136,7 +139,7 @@ class Bus:
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("[NEW] 모터 슬라이더")
+        root.title(f"[NEW] 모터 슬라이더 - {ARM} arm, {PORT}")
         n = len(MOTORS)
         self.bus: Bus | None = None
         self.alive = [False] * n

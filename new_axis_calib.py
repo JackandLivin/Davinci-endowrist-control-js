@@ -1,6 +1,7 @@
 """[NEW] new_axis_calib.py  -  축 슬라이더 기반 캘리브레이션 도구 (단독 실행)
 
-    py -3 new_axis_calib.py
+    py -3 new_axis_calib.py                 (오른팔, COM3)
+    py -3 new_axis_calib.py --arm left      (왼팔, COM4)
 
 new_axis_slider.py 위에 캘리브레이션 기능을 얹은 것. 역구동이 안 되므로 모터를
 슬라이더로 구동하면서 자세를 만들고, 그 자세를 한계로 기록한다.
@@ -18,7 +19,8 @@ new_axis_slider.py 위에 캘리브레이션 기능을 얹은 것. 역구동이 
 최소제곱으로 비율을 구한다. 그 비율이 행렬의 그 축 열이다. 분석 결과는 창 아래에
 보이고, [분석 행렬 적용]을 눌러야 슬라이더에 쓰인다.
 
-기록은 calib_axis.json 에 자동 저장되고 다음 실행 때 읽는다 (원점, 한계 기록, 적용한 행렬).
+기록은 calib_axis_<arm>.json 에 자동 저장되고 다음 실행 때 읽는다 (원점, 한계 기록, 적용한 행렬).
+적용한 값은 arm_<arm>.py 에 쓰여서 new_axis_slider.py / new_motor_slider.py 가 같은 팔로 쓴다.
 부하 > LOAD_ABORT, 부하 > LOAD_SUSTAIN 이 LOAD_SUSTAIN_S 초 지속, 온도 >= TEMP_ABORT_C
 이면 전 모터 토크를 끈다.
 """
@@ -44,7 +46,8 @@ from tkinter import ttk
 
 from serial.tools import list_ports
 
-from new_axis_slider import (AXES, BAUD, DEG_PER_STEP, DT_MAX, LOAD_ABORT, LOAD_SUSTAIN,
+import arm_config
+from new_axis_slider import (ARM, AXES, BAUD, DEG_PER_STEP, DT_MAX, LOAD_ABORT, LOAD_SUSTAIN,
                          LOAD_SUSTAIN_S, MAX_STEP_S, MAX_STEP_S_HARD, MOTOR_IDS,
                          MOTOR_NAMES, PORT, POLLS_PER_TICK, SERVO_ACC, SERVO_SPEED,
                          STEP_PER_DEG, TEMP_ABORT_C, TEMP_EVERY, TICK_MS, TORQUE_LIMIT,
@@ -52,7 +55,7 @@ from new_axis_slider import (AXES, BAUD, DEG_PER_STEP, DT_MAX, LOAD_ABORT, LOAD_
 from new_axis_slider import MATRIX as DEFAULT_MATRIX
 from new_axis_slider import ORIGINS as DEFAULT_ORIGINS
 
-CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib_axis.json")
+CALIB_FILE = arm_config.CALIB_FILE     # calib_axis_right.json / calib_axis_left.json
 
 # 캘리브레이션용 슬라이더 범위 (한계를 찾는 도구라 넉넉하게)
 AXIS_UI = {"Roll": (-180.0, 180.0), "Pitch": (-100.0, 100.0),
@@ -155,10 +158,10 @@ def slider_limits(matrix, origins, limits, current):
 
 
 def sync_to_slider(origins, matrix, limits) -> str:
-    """new_axis_slider.py 와 new_motor_slider.py 의 ORIGINS / MATRIX / MOTOR_LIMIT 줄을 고쳐 쓴다."""
+    """지금 팔의 arm_<arm>.py 의 ORIGINS / MATRIX / MOTOR_LIMIT 줄을 고쳐 쓴다.
+    new_axis_slider.py, new_motor_slider.py 는 이 파일을 읽으므로 따로 고치지 않는다."""
     import re
-    done = []
-    path = os.path.join(_DIR, "new_axis_slider.py")
+    path = arm_config.ARM_FILE
     with open(path, encoding="utf-8") as f:
         src = f.read()
     sec = src.split("MOTOR_LIMIT = ")[1].split("LIMIT_MARGIN_DEG")[0]
@@ -183,29 +186,18 @@ def sync_to_slider(origins, matrix, limits) -> str:
                      + ("]" if i == 3 else ",") + f"     # {_MOTOR_COMMENT[i]} <- {why[i]}")
     src2, n3 = re.subn(r"^MOTOR_LIMIT = \[.*?\]     # [^\n]*", "\n".join(lrows), src2, count=1, flags=re.M | re.S)
     if (n1, n2, n3) != (1, 1, 1):
-        return f"[슬라이더 반영 실패] 줄을 못 찾음 (ORIGINS {n1}, MATRIX {n2}, MOTOR_LIMIT {n3}) - 슬라이더 파일은 그대로"
+        return f"[슬라이더 반영 실패] 줄을 못 찾음 (ORIGINS {n1}, MATRIX {n2}, MOTOR_LIMIT {n3}) - {os.path.basename(path)} 그대로"
     compile(src2, path, "exec")                      # 문법이 깨졌으면 쓰지 않는다
     with open(path, "w", encoding="utf-8") as f:
         f.write(src2)
-    done.append("new_axis_slider.py")
-
-    mpath = os.path.join(_DIR, "new_motor_slider.py")
-    with open(mpath, encoding="utf-8") as f:
-        msrc = f.read()
-    msrc2, n = re.subn(r"^ORIGINS = \[[^\]]*\]", new_origins, msrc, count=1, flags=re.M)
-    if n == 1:
-        compile(msrc2, mpath, "exec")
-        with open(mpath, "w", encoding="utf-8") as f:
-            f.write(msrc2)
-        done.append("new_motor_slider.py")
-    return "슬라이더 코드에 반영: " + ", ".join(done)
+    return f"슬라이더 값에 반영: {os.path.basename(path)}"
 
 
 # ---- 창 --------------------------------------------------------------------
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("[NEW] 축 캘리브레이션")
+        root.title(f"[NEW] 축 캘리브레이션 - {ARM} arm, {PORT}")
         self.bus: Bus | None = None
         self.alive = [False] * 4
         self.torque = [False] * 4
@@ -268,7 +260,7 @@ class App:
 
     # -- UI --
     def _build(self) -> None:
-        tk.Label(self.root, text="[NEW]  캘리브레이션 도구 - 결과는 calib_axis.json, 정리는 CALIBRATION.md",
+        tk.Label(self.root, text=f"[NEW]  캘리브레이션 도구 ({ARM} arm) - 결과는 {os.path.basename(CALIB_FILE)} -> arm_{ARM}.py, 정리는 CALIBRATION.md",
                  bg="#ffe9a8", fg="#6a4b00").pack(fill="x")
         top = ttk.Frame(self.root, padding=8)
         top.pack(fill="x")

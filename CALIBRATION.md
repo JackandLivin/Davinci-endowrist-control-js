@@ -1,7 +1,35 @@
 # 캘리브레이션 기록
 
-`new_axis_calib.py` 로 잰 값이 기준이다. 원자료는 `calib_axis.json`, 이 문서는 그 해석과
-`new_axis_slider.py` / `new_motor_slider.py` 에 반영한 내용이다.
+`new_axis_calib.py` 로 잰 값이 기준이다. 원자료는 `calib_axis_<arm>.json`, 이 문서는 그 해석과
+`arm_<arm>.py` (→ `new_axis_slider.py` / `new_motor_slider.py`) 에 반영한 내용이다.
+**2~5절은 오른팔 기록이다.**
+
+## 0. 양팔 구성 (2026-11-23 변경)
+
+| | 오른팔 | 왼팔 |
+|---|---|---|
+| Windows 포트 | COM3 | COM4 (드라이버 보드가 다름) |
+| Linux 포트 | `/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B3D048071-if00` | 미정 (`arm_left.py` 의 `PORT_LINUX` 또는 `--port`) |
+| 모터 ID | 1 Pitch, 2 셰프트, 3 왼쪽 Jaw, 4 오른쪽 Jaw | 같음 |
+| 값 파일 | `arm_right.py` | `arm_left.py` (아직 미측정: 원점 2048, 행렬/한계는 오른팔 복사) |
+| 원자료 | `calib_axis_right.json` (옛 `calib_axis.json` 이름만 바꿈) | `calib_axis_left.json` (처음 calib 때 생김) |
+
+코드는 양팔 공통이고 **팔별 값 파일만 둘**이다. 팔은 `--arm right|left` (기본 right) 또는
+환경 변수 `ENDOWRIST_ARM` 으로 고른다 (`arm_config.py`). 창 제목에 팔과 포트가 보인다.
+
+    py -3 new_axis_calib.py --arm left
+    py -3 new_axis_slider.py --arm left
+    py -3 new_motor_slider.py --arm left
+
+바뀐 것:
+- `arm_config.py`, `arm_right.py`, `arm_left.py` 새로 만듦. `ORIGINS` / `MATRIX` / `MOTOR_LIMIT` / 포트를
+  `new_axis_slider.py`, `new_motor_slider.py` 에서 `arm_*.py` 로 옮김 (오른팔 값은 그대로).
+- `new_axis_calib.py`: 저장 파일이 `calib_axis_<arm>.json`, [분석 행렬 적용] 이 슬라이더 소스 대신
+  `arm_<arm>.py` 를 고쳐 쓴다. 그래서 왼팔 calib 이 오른팔 값을 덮어쓰지 않는다.
+- `config.py` (옛 worker/center/set_id 용): 포트를 `arm_config` 에서 받음, ID 주석과 `MOTOR_LABELS` 를
+  실제 대응(1 Pitch, 2 Shaft, 3 JawL, 4 JawR)으로 고침. `motion.py` 의 옛 행렬은 처음 설계 기준 그대로다.
+- 현재 오른팔 값은 `arm_right.py` 가 기준이다: ORIGINS = [2025, 2075, 2124, 2126]. 2~5절의 원점/행렬/한계
+  숫자는 그 이전 측정이라 일부 다르다 (Pitch 재측정 등).
 
 > 실제 모터로 다시 돌려 검증한 기록은 아직 없다. 아래 값은 한계 점에서 읽은 실측
 > step 에서 계산한 것이고, `new_axis_slider.py` 의 한계 처리는 시뮬(모터 없이)로만 확인했다.
@@ -165,9 +193,10 @@
 
 ## 9. 다시 캘리브레이션 하려면
 
-1. `py -3 new_axis_calib.py` 를 열고 **[현재 자리에서 토크 ON]**.
+1. `py -3 new_axis_calib.py --arm left` (오른팔은 `--arm` 생략) 를 열고 창 제목의 팔/포트를 확인한 뒤
+   **[현재 자리에서 토크 ON]**.
 2. 모터를 원점 자세에 두고 **[현재 자리를 원점으로]**.
 3. 각 축을 한계까지 움직이고 **[+ 한계 지정]** / **[- 한계 지정]** (Grip 은 + 만).
-4. 창 아래 분석을 보고 **[분석 행렬 적용]**. 결과는 `calib_axis.json` 에 저장된다.
-5. 분석의 `ORIGINS`, `MATRIX` 와 한계 점의 모터 변위를 `new_axis_slider.py` 의 `ORIGINS`,
-   `MATRIX`, `MOTOR_LIMIT` 과 `new_motor_slider.py` 의 `ORIGINS` 에 옮긴다.
+4. 창 아래 분석을 보고 **[분석 행렬 적용]**. 원자료는 `calib_axis_<arm>.json`, 값은 `arm_<arm>.py` 에
+   자동으로 쓰인다 (슬라이더 두 개가 이 파일을 읽으므로 따로 옮길 것 없음).
+5. 왼팔은 거울 배치라 Roll / Yaw 부호가 오른팔과 반대로 나올 수 있다 - 분석 결과의 부호를 확인.

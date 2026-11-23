@@ -6,19 +6,23 @@
 #   motion.py 에 있다.
 # ---------------------------------------------------------------------
 
-# ---- 통신 (5wire 와 같음) ----
-COM_PORT = "COM3"
+# ---- 통신 ----
+# 팔별 포트는 arm_right.py (COM3) / arm_left.py (COM4). --arm left 또는 ENDOWRIST_ARM=left 로 고른다.
+import arm_config
+ARM = arm_config.ARM
+COM_PORT = arm_config.PORT
 BAUDRATE = 1000000
 
-# ---- 모터 ----
-# ID 1~4 를 아래 역할에 그대로 대응시킨다. 실제 ID 가 다르면 이 줄만 고친다.
-#     ID 1 -> 셰프트 회전 (다른 모터와 독립)
-#     ID 2 -> Pitch
-#     ID 3 -> 오른쪽 Jaw
-#     ID 4 -> 왼쪽 Jaw
+# ---- 모터 (양팔 같음, CALIBRATION.md 1절) ----
+#     ID 1 -> Pitch
+#     ID 2 -> 셰프트 회전 (Roll, 다른 모터와 독립)
+#     ID 3 -> 왼쪽 Jaw
+#     ID 4 -> 오른쪽 Jaw
+# (처음 설계는 1 셰프트 / 2 Pitch / 3 오른쪽 Jaw / 4 왼쪽 Jaw 였는데 끼운 순서가 달라 1<->2, 3<->4 로 바뀜.
+#  motion.py 의 옛 행렬은 아직 처음 설계 기준이다 - 새 기준은 new_axis_slider.py / arm_*.py)
 MOTOR_IDS = [1, 2, 3, 4]
 MOTOR_COUNT = len(MOTOR_IDS)
-MOTOR_LABELS = ["Shaft", "Pitch", "JawR", "JawL"]
+MOTOR_LABELS = ["Pitch", "Shaft", "JawL", "JawR"]
 
 # ---- 기구 ----
 STEPS_PER_REV = 4096                 # 1바퀴(360도)당 step
