@@ -1,4 +1,4 @@
-"""[NEW] new_motor_slider.py  -  모터별 각도 슬라이더 (단독 실행, 파일 하나)
+"""[오른팔용 COM3] [NEW] new_motor_slider.py  -  모터별 각도 슬라이더 (단독 실행, 파일 하나)
 
     py -3 new_motor_slider.py               (오른팔, COM3)
     py -3 new_motor_slider.py --arm left    (왼팔, COM4)

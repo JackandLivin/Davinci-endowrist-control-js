@@ -1,4 +1,4 @@
-"""[NEW] new_axis_calib.py  -  축 슬라이더 기반 캘리브레이션 도구 (단독 실행)
+"""[오른팔용 COM3] [NEW] new_axis_calib.py  -  축 슬라이더 기반 캘리브레이션 도구 (단독 실행)
 
     py -3 new_axis_calib.py                 (오른팔, COM3)
     py -3 new_axis_calib.py --arm left      (왼팔, COM4)

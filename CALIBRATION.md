@@ -28,6 +28,14 @@
   `arm_<arm>.py` 를 고쳐 쓴다. 그래서 왼팔 calib 이 오른팔 값을 덮어쓰지 않는다.
 - `config.py` (옛 worker/center/set_id 용): 포트를 `arm_config` 에서 받음, ID 주석과 `MOTOR_LABELS` 를
   실제 대응(1 Pitch, 2 Shaft, 3 JawL, 4 JawR)으로 고침. `motion.py` 의 옛 행렬은 처음 설계 기준 그대로다.
+- 왼팔 전용 실행 파일: `center_left.py`, `new_motor_slider_left.py`, `new_axis_slider_left.py`,
+  `new_axis_calib_left.py` (원본 복사 + 왼팔/COM4 고정 한 줄). 원본 4개는 첫 줄에 `[오른팔용 COM3]` 표시.
+- 왼팔 서보 EEPROM: ID1, ID3 만 각도 제한 2047~3231 / 2047~2846, P 16 이었다 (3번이 2047 아래로 못 가서
+  4번과 같이 안 돌던 원인). ID2, ID4 기준으로 4개 모두 각도 제한 0~4095, P 32 로 맞춤.
+- 왼팔 원점: 팁 중립 자세(step 2788, 2545, 2625, 2625)에서 서보 중심 보정(토크 레지스터 128)으로
+  그 자리를 step 2048 로 만듦 -> ORIGINS = [2048]*4, 양쪽 180도 여유. MATRIX / MOTOR_LIMIT 과
+  `calib_axis_left.json` 의 한계 기록은 오른팔 값을 오른팔 원점 기준 상대값으로 옮긴 것 (왼팔 실측 아님).
+- 오른팔 서보의 P 게인은 아직 확인 안 함 (왼팔을 32 로 맞춘 것이 오른팔과 같은지 COM3 연결 때 확인).
 - 현재 오른팔 값은 `arm_right.py` 가 기준이다: ORIGINS = [2025, 2075, 2124, 2126]. 2~5절의 원점/행렬/한계
   숫자는 그 이전 측정이라 일부 다르다 (Pitch 재측정 등).
 

@@ -1,7 +1,7 @@
 """왼팔 엔도리스트 - 포트와 캘리브레이션 값.
 
 ** 아직 캘리브레이션 안 함 **
-  ORIGINS 는 조립 기준점(2048), MATRIX / MOTOR_LIMIT 은 오른팔 값을 출발점으로 복사해 둔 것이다.
+  ORIGINS / MATRIX / MOTOR_LIMIT 모두 오른팔 값(arm_right.py)을 출발점으로 복사해 둔 것이다.
   new_axis_calib.py --arm left 로 잰 뒤 [분석 행렬 적용] 하면 아래 줄이 자동으로 바뀐다
   (줄 형식을 바꾸지 말 것). 원자료는 calib_axis_left.json.
   거울 배치라 Roll / Yaw 열의 부호가 오른팔과 반대로 나올 수 있다.

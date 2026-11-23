@@ -1,4 +1,4 @@
-"""[NEW] new_axis_slider.py  -  Roll / Pitch / Yaw / Grip 슬라이더 (단독 실행, 파일 하나)
+"""[오른팔용 COM3] [NEW] new_axis_slider.py  -  Roll / Pitch / Yaw / Grip 슬라이더 (단독 실행, 파일 하나)
 
     py -3 new_axis_slider.py
 
