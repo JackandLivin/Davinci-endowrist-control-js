@@ -1,2 +1,6 @@
 __pycache__/
 *.pyc
+
+# Linux 로봇 PC 에서만 쓰는 팔별 덮어쓰기 (arm_left.example.json 참고)
+arm_left.json
+arm_right.json

@@ -34,6 +34,21 @@ coord_sim.py 가 가짜 FR3 + 가짜 손목으로 시험한다.
      -> 시간   손목 자세 목표에 FR3 팁과 같은 모양의 지연: W_cmd = 지연(W*)
      -> 한계   손목 부드러운 한계, 롤 넘김의 J7 / 케이블 / governor 정지
 
+외부 목표 (source = "ext", 2026-11-23) - 펜 대신 바깥 프로그램(정책)이 집게 끝 목표를 준다
+    목표 = 집게 끝 위치(베이스) + 집게 세계 자세 + Grip, 절대값 (ext_link.py 의 목표 블록, upper_teleop 가 읽어 넘긴다).
+    넘겨받는 순간의 집게 끝 / 자세에서 출발해 목표 쪽으로 ext_v_max / ext_w_max 이하로만 간다. 그 뒤는 펜과
+    같은 길이다: 손목 한계와 속도로 깎고, FR3 가 레버를 보상하고(집게 끝 기준, λ=1), 구멍 한계와 안전 정지를 거친다.
+    펜 검사(튐, 과속, 끊김) 대신 목표 끊김(ext_stale)을 본다. 넘겨받을 때 목표가 지금 자리에서 멀면 받지 않는다
+    (ext_engage_pos / ext_engage_rot). 그동안 앞 버튼을 누르면 '작업자 정지' 로 그 자리에 선다 (종료 아님).
+    뒤 버튼은 쓰지 않는다 (Grip 도 목표가 준다). 켤 때 거치대 방향 맞춤은 하지 않는다.
+
+복구 (restore, 2026-11-23) - 펜 제어를 처음 켜기 전 상태로 되돌린다
+    처음 enable() 한 순간의 FR3 팁 자리와 손목 각 (= 삽입해 둔 상태: 15 cm, 손목 곧게) 을 기억해 둔다 (home).
+    restore() 를 부르면 펜 / 외부 목표 추종을 끊고, FR3 팁은 home 자리로 직선으로 (restore_v 이하), 손목 각은 home 각으로
+    (restore_w 이하), FR3 롤 누적각은 0 으로 천천히 되돌린다. 다 가면 꺼진다 (enabled False, info["restored"]).
+    펜과 외부 목표는 보지 않는다. 그동안 앞 버튼 = 작업자 정지. 구멍 한계와 FR3 / tip_pose 정지는 그대로 건다.
+    안전 정지로 꺼진 뒤에도 쓸 수 있다 (호출한 쪽이 enable() 을 먼저 부른다).
+
 무엇을 나눌 수 있나
     손: 위치 3 + 자세 3 + Grip.   FR3 (RCM): 팁 위치 3 + 셰프트 롤 1.   손목: Roll / Pitch / Yaw + Grip.
     셰프트 기울기는 팁 위치가 정한다 (트로카를 지나야 하므로). 손목은 평행 이동을 못 하고, 돌면
@@ -176,6 +191,16 @@ class Split:
     stop_over_pivot: float = 10.0    # 피벗 한계를 이만큼 넘는 요청 [도]
     stop_over_depth: float = 0.03    # 깊이 한계를 이만큼 넘는 요청 [m]
     stop_governor: float = 0.5       # FR3 governor 가 이 아래 (관절 한계에 강하게 걸림)
+    # 외부 목표 (source "ext"): 바깥 프로그램이 준 집게 끝 목표를 따라갈 때
+    ext_v_max: float = 0.030         # 집게 끝 목표가 움직이는 속도 상한 [m/s] (제어기 상한 0.05 에서 레버 보상 몫을 남긴다)
+    ext_w_max: float = 30.0          # 집게 자세 목표가 도는 속도 상한 [도/s] (레버 30 mm x 30도/s = 16 mm/s 가 FR3 몫)
+    ext_grip_rate: float = 120.0     # Grip 목표 속도 상한 [도/s]
+    ext_stale: float = 0.3           # 목표가 이보다 오래되면 끊긴 것으로 보고 선다 [s]
+    ext_engage_pos: float = 0.020    # 넘겨받을 때 목표가 지금 집게 끝에서 이보다 멀면 받지 않는다 [m]
+    ext_engage_rot: float = 30.0     # 같은 뜻, 자세 [도]
+    # 복구 (restore): 펜 제어를 처음 켜기 전 자리로
+    restore_v: float = 0.020         # FR3 팁이 돌아가는 속도 상한 [m/s]
+    restore_w: float = 30.0          # 손목 각 (축마다) / Grip 이 돌아가는 속도 상한 [도/s]
 
 
 @dataclass
@@ -188,6 +213,16 @@ class Fr3State:
     governor: float | None = None    # posture[4]. 1.0 = 안 깎임
     w: np.ndarray | None = None      # 팁 각속도 (세계) [rad/s]. tip_pose 차분. 피벗 보상 예측용
     trocar: np.ndarray | None = None # 구멍 위치 (제어기 trocar_pose). 없으면 시작 팁 + trocar_depth
+
+
+@dataclass
+class ExtTarget:
+    """바깥 프로그램이 준 집게 끝 목표 (ext_link.Target 을 풀어 놓은 것)."""
+    p: np.ndarray                    # 집게 끝 [m] (베이스)
+    W: np.ndarray                    # 집게 세계 자세 (3x3, Geometry.jaw 와 같은 좌표)
+    grip: float                      # [도]
+    age: float = 0.0                 # 쓴 지 몇 초
+    active: bool = True              # False = 놓음
 
 
 @dataclass
@@ -396,6 +431,15 @@ class Coordinator:
         self.W_ramp0: Rot | None = None
         self.off_frozen = np.zeros(3)            # 그동안 쓰는 (FR3 팁 -> 제어점) - 레버 보정 안 함
         self.trip = ""                           # 안전 정지 이유 (켜면 지워진다)
+        self.source = "pen"                      # 집게 목표를 누가 주나: "pen" (Touch) / "ext" (바깥 프로그램)
+        self.src_changed = False                 # 바뀐 직후 한 틱: 추종을 끊고 그 자리에서 새로 시작한다
+        self.ext_p: np.ndarray | None = None     # 외부 목표를 속도 상한으로 따라간 집게 끝 (= 제어점 목표)
+        self.ext_W: Rot | None = None            # 같은 뜻, 집게 자세
+        self.ext_note = ""                       # 외부 목표를 받지 않는 이유 (표시 / 상태 블록)
+        self.home_p: np.ndarray | None = None    # 처음 켠 순간의 FR3 팁 자리 (복구할 곳)
+        self.home_q: dict | None = None          # 그때 손목 각 {Roll, Pitch, Yaw, Grip}
+        self.restoring = False                   # 복구하는 중
+        self.restored = False                    # 복구가 끝났다 (다시 켜면 지워진다)
         self.W0: Rot | None = None               # 묶은 순간의 집게 세계 자세
         self.W_pen: Rot | None = None            # 펜이 정한 집게 세계 자세 (깎기 전)
         self.W_des: Rot | None = None            # 집게 목표 = 손목이 낼 수 있게 깎은 것 (지연 전). FR3 레버 보상도 이것
@@ -432,17 +476,39 @@ class Coordinator:
         """wrist_q = 손목의 지금 목표 {Roll, Pitch, Yaw, Grip}. 여기서 이어간다."""
         self.enabled = True
         self.trip = ""
+        self.restored = False
+        if self.home_q is None:                  # 처음 켤 때의 손목 각 = 복구할 각 (팁 자리는 다음 step 에서 잡는다)
+            self.home_q = {a: float(wrist_q[a]) for a in AXES}
         self.grip = max(GRIP_MIN, min(GRIP_USER_MAX, wrist_q["Grip"]))
         self.solver.reset(wrist_q)
         self.ref_solver.reset(wrist_q)
         self.rate.reset(wrist_q)
         self.wrist_out = {a: wrist_q[a] for a in AXES}
-        self.need_align = self.split.follow == "button" and self.split.align_start
+        self.need_align = (self.split.follow == "button" and self.split.align_start
+                           and self.source == "pen")   # 외부 목표는 지금 자세에서 이어간다 (거치대 맞춤 없음)
         self.W_ref, self.R_dock, self.aligning, self.ramping = None, None, False, False
         # 롤 누적각은 지우지 않는다: FR3 롤 기준을 계속 쥐고 있어서, 0 으로 되돌리면 그만큼 거꾸로 돈다
 
     def disable(self) -> None:
         self.enabled = False                     # 다음 step 에서 추종을 끊고 그 자리에 선다
+
+    def restore(self) -> bool:
+        """복구 시작. 기억해 둔 자리가 없으면 (한 번도 켠 적 없음) False."""
+        if self.home_p is None or self.home_q is None:
+            return False
+        self.restoring = True
+        self.restored = False
+        return True
+
+    def set_source(self, source: str) -> None:
+        """집게 목표를 주는 쪽을 바꾼다. 따라가던 중이면 다음 step 에서 그 자리에 서고 새로 시작한다
+        (pen: 앞 버튼을 눌러 새 원점, ext: 목표가 가까이 오면 넘겨받는다)."""
+        if source not in ("pen", "ext"):
+            raise ValueError(f"source 는 pen / ext 여야 합니다 (받은 값 {source!r})")
+        if source != self.source:
+            self.source = source
+            self.src_changed = True
+            self.ext_note = ""
 
     # -- 구멍 --
     def _trocar(self, fr3: Fr3State) -> None:
@@ -487,8 +553,9 @@ class Coordinator:
     # -- 한 틱 --
     def step(self, now: float, pen_pos: np.ndarray, pen_rot: np.ndarray, front: bool, back: bool,
              fr3: Fr3State, wrist_q: dict, wrist_speed: float = fe.FOLLOW_STEP_S,
-             pen_age: float = 0.0) -> Command:
-        """wrist_q = 손목 창의 지금 목표, wrist_speed = 창 궤적 속도 상한 [step/s], pen_age = 펜 데이터 나이 [s]."""
+             pen_age: float = 0.0, ext: ExtTarget | None = None) -> Command:
+        """wrist_q = 손목 창의 지금 목표, wrist_speed = 창 궤적 속도 상한 [step/s], pen_age = 펜 데이터 나이 [s],
+        ext = 바깥 프로그램의 집게 끝 목표 (source "ext" 일 때만 쓴다)."""
         s = self.split
         dt = 0.0 if self.t_prev is None else max(0.0, min(0.1, now - self.t_prev))
         self.t_prev = now
@@ -508,7 +575,26 @@ class Coordinator:
         # 추종 시작 / 끝
         edge = bool(front) and not self.front_prev
         self.front_prev = bool(front)
-        if s.follow == "hold":
+        if self.enabled and self.home_p is None and fresh:      # 처음 켠 순간의 팁 자리 (복구할 곳)
+            self.home_p = (self.p_cmd if self.p_cmd is not None else fr3.p).copy()
+        if self.restoring and (not self.enabled or self.home_p is None):
+            self.restoring = False
+        if self.src_changed:                     # 주는 쪽이 바뀌었다: 그 자리에 서고 새로 시작한다
+            self.src_changed = False
+            self.aligning = self.need_align = False
+            if self.clutch:
+                self._release(now)
+                self.clutch = False
+        use_ext = self.source == "ext"
+        if self.restoring:                       # 복구 중: 펜도 외부 목표도 보지 않는다. 앞 버튼 = 작업자 정지
+            pressed = False
+            if edge:
+                self.trip = "작업자 정지 (복구 중 앞 버튼)"
+                self.enabled = False
+                self.restoring = False
+        elif use_ext:
+            pressed = self._ext_wanted(edge, ext, fr3, wrist_q)
+        elif s.follow == "hold":
             pressed = bool(front) and self.enabled
         elif not self.enabled:
             pressed = False
@@ -526,7 +612,9 @@ class Coordinator:
             self.t_toggle = now
         else:
             pressed = self.clutch
-        if pressed and not self.clutch:
+        if pressed and not self.clutch and use_ext:
+            self._engage_ext(now, fr3, wrist_q)
+        elif pressed and not self.clutch:
             self.v_pen = 0.0
             self._engage(now, pen_pos, pen_rot, fr3, wrist_q)
         elif not pressed and self.clutch:
@@ -536,8 +624,14 @@ class Coordinator:
         # Grip: 뒤 버튼 누르는 동안 열리고, 놓으면 GRIP_CLOSED 로 닫힌다
         if self.enabled:
             g_hi = min(GRIP_MAX, GRIP_USER_MAX)
-            target = g_hi if back else GRIP_CLOSED
-            step = GRIP_RATE * dt
+            if self.restoring:                   # 복구 중: 처음 켤 때의 Grip 으로
+                target, step = max(GRIP_MIN, min(g_hi, self.home_q["Grip"])), s.restore_w * dt
+            elif use_ext:                        # 외부 목표: 따라가는 동안만 목표의 Grip 으로, 아니면 그대로
+                target = max(GRIP_MIN, min(g_hi, ext.grip)) if self.clutch and ext is not None else self.grip
+                step = s.ext_grip_rate * dt
+            else:
+                target = g_hi if back else GRIP_CLOSED
+                step = GRIP_RATE * dt
             self.grip += max(-step, min(step, target - self.grip))
             self.grip = max(GRIP_MIN, min(g_hi, self.grip))
         else:
@@ -561,7 +655,25 @@ class Coordinator:
         p_prev = self.p_cmd
         req_raw, over, limited = None, [], False
         ang_req, depth_req, ws_limited, gross = float("nan"), float("nan"), False, ""
-        if self.clutch:
+        if self.clutch and use_ext:
+            # 외부 목표: 넘겨받은 자리에서 목표 쪽으로 속도 상한 안에서만 간다. 그 뒤는 펜과 같다.
+            if ext is not None and ext.age <= s.ext_stale:      # 끊겼으면 가던 자리에 둔다 (아래에서 정지)
+                dp = np.asarray(ext.p, dtype=float) - self.ext_p
+                n_dp, lim = float(np.linalg.norm(dp)), s.ext_v_max * dt
+                self.ext_p = self.ext_p + (dp if n_dp <= lim else dp * (lim / n_dp))
+                rv = (self.ext_W.inv() * Rot.from_matrix(ext.W)).as_rotvec()
+                a_rv, lim = float(np.linalg.norm(rv)), math.radians(s.ext_w_max) * dt
+                self.ext_W = Rot.from_matrix(
+                    (self.ext_W * Rot.from_rotvec(rv if a_rv <= lim else rv * (lim / a_rv))).m)
+            self.W_pen = self.ext_W
+            req_raw, q_ref, over = self.ref_solver.solve(self.W_pen, R_tip, self.grip)
+            q_ref, limited = self.rate.step(q_ref, dt, s.rate_margin * wrist_speed)
+            self.W_des = self.geom.jaw(R_tip, q_ref)
+            self.p_cp = self.ext_p.copy()
+            p_want = self.p_cp - self.geom.offset(self.W_des, R_tip, 1.0)    # 목표는 늘 집게 끝 (λ=1)
+            self.p_cmd, ang_req, depth_req, ws_limited, gross = self._guard(p_want)
+            self.p_hold = None
+        elif self.clutch:
             if self.ref_world:
                 # 거치대 기준: 펜이 거치대 자세에서 Touch 좌표계로 돈 회전을 같은 대응으로 베이스 축 회전으로 옮겨
                 # 기준 자세에 곱한다 (펜을 수평으로 돌리면 팁도 베이스 수직축 둘레로). 팁과 펜의 몸통 롤이 달라도 맞다.
@@ -606,6 +718,12 @@ class Coordinator:
             self.p_cp = None
             if self.p_hold is None:
                 self.p_hold = fr3.p.copy()
+            if self.restoring:                   # 붙잡은 자리를 처음 켠 자리 쪽으로 직선으로 옮긴다 (구멍 한계 안에서)
+                d_home = self.home_p - self.p_hold
+                n_home, lim = float(np.linalg.norm(d_home)), s.restore_v * dt
+                self.p_hold = self.p_hold + (d_home if n_home <= lim else d_home * (lim / n_home))
+                self.p_hold = self._guard(self.p_hold)[0]
+                self.W_des = self.W_pen = None   # 손목은 아래에서 각으로 직접 되돌린다 (자세 보상 없음)
             self.p_cmd = self.p_hold.copy()
         if p_prev is not None and dt > 0.0:
             v = float(np.linalg.norm(self.p_cmd - p_prev)) / dt
@@ -619,13 +737,29 @@ class Coordinator:
                 self.enabled = False
                 self.aligning = False
                 self.W_des = self.W_pen = None
+        if self.restoring:
+            why = ""
+            if not fresh:
+                why = f"tip_pose 끊김 ({fr3.age:.2f} 초)"
+            elif p_prev is not None and float(np.linalg.norm(p_prev - fr3.p)) > s.stop_fr3_err:
+                why = f"FR3 가 명령을 못 따라감 ({np.linalg.norm(p_prev - fr3.p) * 1e3:.0f} mm)"
+            elif fr3.governor is not None and fr3.governor < s.stop_governor:
+                why = f"FR3 관절 한계 governor {fr3.governor:.2f}"
+            if why:
+                self.trip = "복구 중 " + why
+                self.enabled = False
+                self.restoring = False
+                self.p_hold = fr3.p.copy()
+                self.p_cmd = self.p_hold.copy()
         if self.clutch:
             why = ""
-            if pen_age > s.stop_pen_stale:
+            if use_ext and (ext is None or ext.age > s.ext_stale):
+                why = "외부 목표 끊김" + ("" if ext is None else f" ({ext.age:.2f} 초)")
+            elif not use_ext and pen_age > s.stop_pen_stale:
                 why = f"펜 데이터 끊김 ({pen_age:.2f} 초)"
-            elif jump > s.stop_pen_jump:
+            elif not use_ext and jump > s.stop_pen_jump:
                 why = f"펜이 한 틱에 {jump * 1e3:.0f} mm 튐"
-            elif self.v_pen > s.stop_pen_speed:
+            elif not use_ext and self.v_pen > s.stop_pen_speed:
                 why = f"펜 속도 {self.v_pen:.2f} m/s"
             elif not fresh:
                 why = f"tip_pose 끊김 ({fr3.age:.2f} 초)"
@@ -654,8 +788,16 @@ class Coordinator:
             state = f"안전 정지: {self.trip}" if self.trip else "꺼짐"
         else:
             hold = self.wrist_out or wrist_q
-            if self.W_cmd is None:
-                state = ("시작 대기 - 앞 버튼을 누르면 그 순간부터 계속 추종" if s.follow == "button"
+            if self.restoring:                   # 손목 각을 처음 켤 때의 각으로, 축마다 restore_w 이하로
+                lim = s.restore_w * dt
+                wrist = {a: hold[a] + max(-lim, min(lim, self.home_q[a] - hold[a])) for a in ("Roll", "Pitch", "Yaw")}
+                self.solver.reset(wrist)
+                self.ref_solver.reset(wrist)
+                self.rate.reset(wrist)
+                state = "복구 중 - 펜 제어를 처음 켜기 전 자리로 돌아갑니다 (앞 버튼 = 정지)"
+            elif self.W_cmd is None:
+                state = ("외부 목표 대기" + (f" - {self.ext_note}" if self.ext_note else "") if use_ext else
+                         "시작 대기 - 앞 버튼을 누르면 그 순간부터 계속 추종" if s.follow == "button"
                          else "손목 관절 유지 (앞 버튼 대기)")
                 wrist = {"Roll": hold["Roll"], "Pitch": hold["Pitch"], "Yaw": hold["Yaw"]}
             elif not fresh:
@@ -664,7 +806,9 @@ class Coordinator:
             else:
                 state = ("켤 때 거치대 방향 맞추는 중 - FR3 고정, 손목만" if self.aligning else
                          "누른 뒤 팁이 펜 자세로 천천히 가는 중 (FR3 레버 보정 잠시 끔)" if self.ramping else
+                         "외부 목표 추종 중" if self.clutch and use_ext else
                          "추종 중" if self.clutch else
+                         "외부 목표 대기" + (f" - {self.ext_note}" if self.ext_note else "") if use_ext else
                          "거치대 방향 맞춤 완료 - 앞 버튼을 누르면 추종" if self.W_ref is not None else
                          "멈춤 - 앞 버튼을 누르면 그 순간을 새 원점으로 다시 추종" if s.follow == "button" else
                          "공간 자세 유지 중")
@@ -691,6 +835,18 @@ class Coordinator:
         if self.n_ticks <= ROLL_ANCHOR_TICKS:
             self.roll.reset()
             twist, hold_roll = 0.0, False
+        elif self.restoring:                     # FR3 가 넘겨받은 롤 (누적각) 도 0 으로 천천히 되돌린다
+            lim = math.radians(s.roll_rate) * dt
+            self.roll.twist -= max(-lim, min(lim, self.roll.twist))
+            self.roll.rate, self.roll.why = 0.0, "복구 중"
+            twist, hold_roll = self.roll.twist, True
+            done_w = all(abs(self.home_q[a] - wrist[a]) < 0.05 for a in ("Roll", "Pitch", "Yaw")) \
+                and abs(self.grip - max(GRIP_MIN, min(GRIP_USER_MAX, self.home_q["Grip"]))) < 0.05
+            if (done_w and abs(self.roll.twist) < 1e-4 and float(np.linalg.norm(self.home_p - self.p_hold)) < 1e-5
+                    and float(np.linalg.norm(self.home_p - fr3.p)) < 0.002):
+                self.restoring = False           # 다 돌아왔다: 꺼진다 (펜 제어를 켜기 전 상태)
+                self.restored = True
+                self.enabled = False
         else:
             twist, hold_roll = self.roll.step(dt, psi, fr3.j7, self.j7_ref, block), True
 
@@ -707,6 +863,8 @@ class Coordinator:
             "fr3_err": float(np.linalg.norm(self.p_cmd - fr3.p)), "v_cmd": self.v_cmd, "v_pen": self.v_pen,
             "ws_limited": ws_limited, "pivot_req": ang_req, "depth_req": depth_req,
             "tip_depth": tip_depth, "tip_pivot": tip_ang, "depth_start": self.depth_start, "rcm_src": self.rcm_src,
+            "source": self.source, "ext_note": self.ext_note,
+            "restoring": self.restoring, "restored": self.restored, "has_home": self.home_p is not None,
         }
         return Command(self.p_cmd.copy(), twist, hold_roll, wrist, self.clutch, info)
 
@@ -784,6 +942,56 @@ class Coordinator:
             self.a_map = device_map(fr3.R, self.split.map_roll)
         else:                                    # 예전: 펜 몸통 기준 (펜을 어떻게 쥐었는지에 따라 바뀐다)
             self.a_map = self.W0.m @ self.pen0.T if self.map_frame == "jaw" else fr3.R @ self.pen0.T
+        self.W_des = self.W_pen = W_now
+        self.ref_solver.reset(q)
+        self.rate.reset(q)
+        self.lag.reset(W_now, now)
+
+    def _ext_wanted(self, edge: bool, ext: ExtTarget | None, fr3: Fr3State, wrist_q: dict) -> bool:
+        """외부 목표를 따라갈 것인가. 따라가던 중 끊긴 것은 안전 정지 쪽에서 본다 (여기서는 계속 True)."""
+        s = self.split
+        if not self.enabled:
+            return False
+        if edge:                                 # 앞 버튼 = 작업자 정지 (종료가 아니라 그 자리에 선다)
+            self.trip = "작업자 정지 (앞 버튼)"
+            self.enabled = False
+            return False
+        if self.clutch:
+            if ext is not None and not ext.active:
+                self.ext_note = "바깥에서 놓음"
+                return False
+            return True
+        if ext is None or not ext.active:
+            self.ext_note = "목표 없음 (바깥 프로그램이 아직 몰지 않는다)"
+            return False
+        if ext.age > s.ext_stale:
+            self.ext_note = f"목표가 {ext.age:.1f} 초 전 것"
+            return False
+        if fr3.age > self.tip_stale:
+            self.ext_note = "tip_pose 끊김"
+            return False
+        q = self.wrist_out or wrist_q
+        W_now = self.geom.jaw(fr3.R, q)
+        base = self.p_cmd if self.p_cmd is not None else fr3.p
+        p_now = base + self.geom.offset(W_now, fr3.R, 1.0)
+        d_pos = float(np.linalg.norm(np.asarray(ext.p, dtype=float) - p_now))
+        d_rot = math.degrees(float(np.linalg.norm((W_now.inv() * Rot.from_matrix(ext.W)).as_rotvec())))
+        if d_pos > s.ext_engage_pos or d_rot > s.ext_engage_rot:
+            self.ext_note = (f"목표가 지금 자리에서 {d_pos * 1e3:.0f} mm / {d_rot:.0f}도 떨어져 있어 받지 않음 "
+                             f"(허용 {s.ext_engage_pos * 1e3:.0f} mm / {s.ext_engage_rot:.0f}도)")
+            return False
+        self.ext_note = ""
+        return True
+
+    def _engage_ext(self, now: float, fr3: Fr3State, wrist_q: dict) -> None:
+        """외부 목표로 넘겨받기: 이 순간의 집게 끝 / 집게 자세에서 출발한다 (FR3 명령이 안 튄다)."""
+        q = self.wrist_out or wrist_q
+        W_now = self.geom.jaw(fr3.R, q)
+        self.R_tip0 = fr3.R.copy()
+        base = (self.p_cmd if self.p_cmd is not None else fr3.p).copy()
+        self.ext_p = base + self.geom.offset(W_now, fr3.R, 1.0)
+        self.ext_W = W_now
+        self.ramping = False
         self.W_des = self.W_pen = W_now
         self.ref_solver.reset(q)
         self.rate.reset(q)

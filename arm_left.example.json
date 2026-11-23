@@ -1,0 +1,54 @@
+{
+  "_note": "Linux 로봇 PC 에서만 쓰는 덮어쓰기 (git 에 넣지 않는다). 기본값은 arm_left.py 이고, 이 파일이 arm_left.json 으로 있으면 그 값 대신 쓴다. port = ls /dev/serial/by-id/ 값, origins/matrix = new_axis_calib.py --arm left 결과, motor_limit = 한계 점 모터 변위 [도]. 아래 숫자는 오른팔 값 (자리 표시용) - 왼팔을 재서 채운 뒤 이름을 바꿀 것. 보드 경로만 정하면 되는 경우에는 arm_left.py 의 PORT_LINUX 한 줄을 채우는 쪽이 간단하다.",
+  "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_XXXXXXXXXX-if00",
+  "origins": [
+    2025,
+    2075,
+    2124,
+    2126
+  ],
+  "matrix": [
+    [
+      0.0,
+      -1.0428,
+      0.0,
+      0.0
+    ],
+    [
+      -0.6345,
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      -0.6887,
+      1.236,
+      -0.4568
+    ],
+    [
+      0.0,
+      -0.7169,
+      1.2527,
+      0.4252
+    ]
+  ],
+  "motor_limit": [
+    [
+      -74.8,
+      71.2
+    ],
+    [
+      -112.3,
+      116.1
+    ],
+    [
+      -117.3,
+      117.5
+    ],
+    [
+      -121.6,
+      116.4
+    ]
+  ]
+}

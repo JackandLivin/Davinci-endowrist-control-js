@@ -288,11 +288,16 @@ def serial_candidates() -> list[tuple[str, str]]:
     return out
 
 
-def pick_port(given: str | None) -> tuple[str | None, str]:
+def pick_port(given: str | None, auto: bool = True) -> tuple[str | None, str]:
+    """auto=False: 고정 경로가 없을 때 '하나뿐인 포트' 를 잡지 않는다 (보드가 둘일 때 남의 팔 보드를 잡지 않게)."""
     if given:
         return given, ""
-    if os.path.exists(base.LINUX_PORT):          # 엔도리스트 보드 (시리얼 번호 고정)
+    if base.LINUX_PORT and os.path.exists(base.LINUX_PORT):   # 엔도리스트 보드 (시리얼 번호 고정)
         return base.LINUX_PORT, ""
+    if not auto:
+        return None, (f"{base.LINUX_PORT or '이 팔 보드 경로(PORT_LINUX)'} 가 없습니다 "
+                      "(이 팔 보드 USB 확인, 다른 경로면 --port). 시뮬로 동작. "
+                      "보이는 포트: " + (" / ".join(d for d, _ in serial_candidates()) or "없음"))
     c = serial_candidates()
     if len(c) == 1:
         return c[0][0], ""

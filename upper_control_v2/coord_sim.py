@@ -1,7 +1,7 @@
 """coord_sim.py  -  상위 제어기(coordinator.py)를 가짜 FR3 + 가짜 손목으로 닫힌 고리로 돌린다
 
     /usr/bin/python3 coord_sim.py               점검 + 시나리오 전부, 표로 요약
-    /usr/bin/python3 coord_sim.py --selftest    점검만 (부호, 기하, FR3 모델 지연)
+    /usr/bin/python3 coord_sim.py --selftest    점검만 (부호, 기하, FR3 모델 지연, 외부 목표 추종 / 정지)
     /usr/bin/python3 coord_sim.py --csv out.csv 시나리오 표를 CSV 로도
 
 ROS, 서보, 펜 없이 돈다. 실기 전에 분담 설정(--rot-center, 롤 넘김)이 무엇을 바꾸는지 숫자로 본다.
@@ -405,6 +405,154 @@ def selftest(verbose: bool = True) -> bool:
           and wobble < 1.0,
           f"손목 Roll 100 -> {final[1]:.1f}도 (최저 {overshoot:.1f}), J7 {math.degrees(final[2] - HOME_J7):+.1f}도, "
           f"그동안 집게 자세 최대 흔들림 {wobble:.2f}도 (서보 지연 30 ms 포함)")
+
+    # 6~10) 외부 목표 (source "ext"): 바깥 프로그램이 준 집게 끝 목표를 따라간다
+    geom = co.Geometry()
+    split = co.Split()
+
+    def ext_run(target, T: float, front=lambda t: False, source=lambda t: "ext", restore_at=None, reenable_at=None):
+        """target(t, p_jaw0, W0) -> ExtTarget | None. (기록, 제어기). 기록 = 틱마다 dict."""
+        fr3 = Fr3Sim(p0, R0)
+        q0 = {"Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0, "Grip": 0.0}
+        wrist = WristSim(q0)
+        coord = co.Coordinator(geom, split)
+        coord.set_source(source(0.0))
+        coord.enable(dict(q0))
+        west = OmegaEst()
+        W0 = geom.jaw(R0, q0)
+        pj0 = p0 + geom.offset(W0, R0, 1.0)
+        rows, c = [], None
+        for k in range(int(T / DT)):
+            t = k * DT
+            if k % 5 == 0:
+                coord.set_source(source(t))
+                if reenable_at is not None and abs(t - reenable_at) < 1e-9:
+                    coord.enable(dict(wrist.req))                 # 안전 정지 뒤 창이 다시 켜는 것
+                if restore_at is not None and abs(t - restore_at) < 1e-9:
+                    coord.restore()
+                st = co.Fr3State(p=fr3.p.copy(), R=fr3.R.copy(), age=0.0, j7=fr3.j7, governor=1.0,
+                                 w=west.update(t, fr3.R), trocar=fr3.p_rcm)
+                c = coord.step(t, np.zeros(3), np.eye(3), front(t), False, st, wrist.req, ext=target(t, pj0, W0))
+                fr3.command(c.p_cmd, c.roll_twist, c.roll_hold)
+                qa = wrist.actual(t)
+                Wa = geom.jaw(fr3.R, qa)
+                rows.append(dict(t=t, p_jaw=fr3.p + geom.offset(Wa, fr3.R, 1.0), W=Wa.m, grip=qa["Grip"],
+                                 cp=None if coord.p_cp is None else coord.p_cp.copy(), clutch=c.clutch,
+                                 trip=c.info["trip"], note=c.info["ext_note"], p_tip=fr3.p.copy(),
+                                 enabled=coord.enabled, q=dict(qa), j7=fr3.j7, restoring=c.info["restoring"],
+                                 restored=c.info["restored"]))
+            if k % 20 == 0 and c is not None:
+                wrist.gui_tick(c.wrist)
+            wrist.step(t, DT)
+            fr3.step()
+        return rows, coord, pj0, W0
+
+    def cp_speed(rows) -> float:
+        cps = [(r["t"], r["cp"]) for r in rows if r["cp"] is not None]
+        return max((float(np.linalg.norm(b[1] - a[1])) / (b[0] - a[0]) for a, b in zip(cps, cps[1:])), default=0.0)
+
+    # 6) 목표가 12 mm 옮겨 가고 20도 돌고 Grip 40 -> 집게 끝이 그리로 간다 (속도 상한 안에서, 정지 없이)
+    d_goal = np.array([0.006, -0.008, 0.006])
+    dW = Rot.from_rotvec(np.radians([0.0, 20.0, 0.0]))
+
+    def tgt_move(t, pj0, W0):
+        u = _smooth(min(1.0, max(0.0, (t - 0.5) / 2.0)))
+        return co.ExtTarget(p=pj0 + u * d_goal, W=(W0 * Rot.from_rotvec(u * dW.as_rotvec())).m, grip=40.0 * u, age=0.01)
+
+    rows, coord, pj0, W0 = ext_run(tgt_move, 6.0)
+    end = rows[-1]
+    e_pos = float(np.linalg.norm(end["p_jaw"] - (pj0 + d_goal))) * 1e3
+    e_rot = ang_deg(end["W"] @ (W0 * dW).m.T)
+    check("외부 목표 추종", end["clutch"] and not end["trip"] and e_pos < 1.5 and e_rot < 2.0
+          and abs(end["grip"] - 40.0) < 2.0 and cp_speed(rows) <= split.ext_v_max * 1.02,
+          f"끝 오차 {e_pos:.2f} mm / {e_rot:.2f}도, Grip {end['grip']:.1f}, 제어점 최고 속도 "
+          f"{cp_speed(rows) * 1e3:.1f} mm/s (상한 {split.ext_v_max * 1e3:.0f})")
+
+    # 7) 따라가던 중 목표가 한 번에 10 mm 튄다 -> 제어점은 속도 상한으로만 가고 정지하지 않는다
+    def tgt_jump(t, pj0, W0):
+        return co.ExtTarget(p=pj0 + (np.array([0.0, 0.010, 0.0]) if t > 1.0 else 0.0), W=W0.m, grip=0.0, age=0.01)
+
+    rows, coord, pj0, W0 = ext_run(tgt_jump, 4.0)
+    v_tip = max(float(np.linalg.norm(b["p_tip"] - a["p_tip"])) / (b["t"] - a["t"]) for a, b in zip(rows, rows[1:]))
+    end = rows[-1]
+    e_pos = float(np.linalg.norm(end["p_jaw"] - (pj0 + [0.0, 0.010, 0.0]))) * 1e3
+    check("외부 목표 튐", not any(r["trip"] for r in rows) and cp_speed(rows) <= split.ext_v_max * 1.02
+          and v_tip <= Fr3Sim.VMAX * 1.05 and e_pos < 1.5,
+          f"10 mm 튐 -> 제어점 {cp_speed(rows) * 1e3:.1f} mm/s, FR3 팁 최고 {v_tip * 1e3:.1f} mm/s, 끝 오차 {e_pos:.2f} mm, 정지 없음")
+
+    # 8) 처음부터 멀리 있는 목표는 받지 않는다 (팔은 그 자리)
+    def tgt_far(t, pj0, W0):
+        return co.ExtTarget(p=pj0 + np.array([0.05, 0.0, 0.0]), W=W0.m, grip=0.0, age=0.01)
+
+    rows, coord, pj0, W0 = ext_run(tgt_far, 2.0)
+    moved = max(float(np.linalg.norm(r["p_jaw"] - pj0)) for r in rows) * 1e3
+    check("먼 목표 거부", not any(r["clutch"] for r in rows) and moved < 0.2 and "받지 않음" in rows[-1]["note"],
+          f"50 mm 떨어진 목표 -> 추종 안 함, 팔 이동 {moved:.2f} mm ({rows[-1]['note'][:28]}...)")
+
+    # 9) 목표가 끊기면 (오래된 값) 그 자리에 서고 안전 정지, 앞 버튼도 정지
+    def tgt_stale(t, pj0, W0):
+        u = min(1.0, t / 2.0)
+        return co.ExtTarget(p=pj0 + u * np.array([0.0, 0.0, 0.02]), W=W0.m, grip=0.0,
+                            age=0.01 if t < 1.0 else t - 1.0)
+
+    rows, coord, pj0, W0 = ext_run(tgt_stale, 3.0)
+    t_trip = next((r["t"] for r in rows if r["trip"]), None)
+    after = [r for r in rows if t_trip is not None and r["t"] > t_trip + 0.8]
+    drift = max((float(np.linalg.norm(r["p_tip"] - after[0]["p_tip"])) for r in after), default=1.0) * 1e3
+    ok_stale = t_trip is not None and abs(t_trip - (1.0 + split.ext_stale)) < 0.05 and "끊김" in rows[-1]["trip"] \
+        and drift < 0.3 and not rows[-1]["enabled"]
+    rows2, coord2, _, _ = ext_run(tgt_move, 3.0, front=lambda t: 1.5 < t < 1.7)
+    t_op = next((r["t"] for r in rows2 if r["trip"]), None)
+    after2 = [r for r in rows2 if t_op is not None and r["t"] > t_op + 0.8]
+    drift2 = max((float(np.linalg.norm(r["p_tip"] - after2[0]["p_tip"])) for r in after2), default=1.0) * 1e3
+    check("목표 끊김 / 작업자 정지", ok_stale and t_op is not None and "작업자" in rows2[-1]["trip"] and drift2 < 0.3
+          and not coord2.quit,
+          f"끊긴 뒤 {(t_trip or 0) - 1.0:.2f} 초에 정지 ('{rows[-1]['trip']}'), 그 뒤 팁 이동 {drift:.2f} mm; "
+          f"앞 버튼 -> '{rows2[-1]['trip']}' (종료 아님), 그 뒤 {drift2:.2f} mm")
+
+    # 10) 따라가던 중 펜으로 되돌리면 그 자리에 서고, 펜은 앞 버튼을 눌러야 다시 따라간다
+    rows, coord, pj0, W0 = ext_run(tgt_move, 4.0, source=lambda t: "ext" if t < 1.5 else "pen")
+    k = next(i for i, r in enumerate(rows) if r["t"] >= 1.5)
+    after = [r for r in rows if r["t"] > 2.5]
+    drift = max(float(np.linalg.norm(r["p_tip"] - after[0]["p_tip"])) for r in after) * 1e3
+    check("펜으로 되돌리기", rows[k - 1]["clutch"] and not any(r["clutch"] for r in rows[k + 1:]) and drift < 0.3
+          and not any(r["trip"] for r in rows) and rows[-1]["enabled"],
+          f"바꾼 뒤 추종 끊김, 정지 없음, 켜진 채로 대기, 그 뒤 팁 이동 {drift:.2f} mm")
+
+    # 11) 복구: 외부 목표로 12 mm + 20 도 + Grip 40 간 뒤 restore -> 처음 켠 자리 (팁, 손목 각, Grip, J7) 로 돌아가 꺼진다
+    def v_tip_max(rows):
+        return max(float(np.linalg.norm(b["p_tip"] - a["p_tip"])) / (b["t"] - a["t"]) for a, b in zip(rows, rows[1:]))
+
+    rows, coord, pj0, W0 = ext_run(tgt_move, 9.0, restore_at=4.0)
+    mid = next(r for r in rows if r["t"] >= 3.99)
+    end = rows[-1]
+    t_done = next((r["t"] for r in rows if r["restored"]), None)
+    e_tip = float(np.linalg.norm(end["p_tip"] - p0)) * 1e3
+    e_q = max(abs(end["q"][a]) for a in ("Roll", "Pitch", "Yaw", "Grip"))
+    away = float(np.linalg.norm(mid["p_tip"] - p0)) * 1e3
+    after = [r for r in rows if t_done is not None and r["t"] > t_done + 0.8]
+    drift = max((float(np.linalg.norm(r["p_tip"] - after[-1]["p_tip"])) for r in after), default=1.0) * 1e3
+    check("복구", t_done is not None and not end["enabled"] and not end["trip"] and e_tip < 0.5 and e_q < 0.5
+          and abs(end["j7"] - HOME_J7) < math.radians(0.5) and v_tip_max([r for r in rows if r["t"] > 4.0]) <= split.restore_v * 1.3
+          and drift < 0.3 and away > 3.0,
+          f"팁이 {away:.1f} mm 떨어진 자리에서 {(t_done or 0) - 4.0:.1f} 초에 복구, 끝 오차 팁 {e_tip:.2f} mm / 손목 {e_q:.2f}도, "
+          f"복구 중 팁 최고 {v_tip_max([r for r in rows if r['t'] > 4.0]) * 1e3:.1f} mm/s, 끝난 뒤 꺼짐, 그 뒤 이동 {drift:.2f} mm")
+
+    # 12) 안전 정지 (목표 끊김) 로 꺼진 뒤에도 복구된다 (다시 켠 뒤 restore), 복구 중 앞 버튼 = 정지
+    rows, coord, pj0, W0 = ext_run(tgt_stale, 8.0, reenable_at=2.5, restore_at=2.505)
+    end = rows[-1]
+    t_done = next((r["t"] for r in rows if r["restored"]), None)
+    e_tip = float(np.linalg.norm(end["p_tip"] - p0)) * 1e3
+    rows2, coord2, _, _ = ext_run(tgt_move, 7.0, restore_at=4.0, front=lambda t: 4.3 < t < 4.5)
+    t_op = next((r["t"] for r in rows2 if "복구 중 앞 버튼" in r["trip"]), None)
+    after2 = [r for r in rows2 if t_op is not None and r["t"] > t_op + 0.8]
+    drift2 = max((float(np.linalg.norm(r["p_tip"] - after2[-1]["p_tip"])) for r in after2), default=1.0) * 1e3
+    check("정지 뒤 복구 / 복구 중 정지", any(r["trip"] for r in rows if r["t"] < 2.5) and t_done is not None and e_tip < 0.5
+          and not end["enabled"] and t_op is not None and drift2 < 0.3 and not rows2[-1]["restored"],
+          f"안전 정지 뒤 다시 켜고 복구 -> 팁 오차 {e_tip:.2f} mm; 복구 중 앞 버튼 -> 그 자리 (그 뒤 {drift2:.2f} mm)")
+
+    # 13) 한 번도 켠 적이 없으면 복구할 자리가 없다
+    check("복구할 자리 없음", co.Coordinator(geom, split).restore() is False, "켜기 전 restore() -> False")
     return ok
 
 

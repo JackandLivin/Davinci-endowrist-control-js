@@ -1,5 +1,7 @@
 # 이번 세션용 복사본 (2026-11-09): 원본 /home/rosota/Rosota-FR3-Control/ros2_ws/src/laparo_twist_controller/config/laparo_joint_teleop.yaml
-# 다른 점은 trocar_depth 0.10 -> 0.15 하나뿐 (집게 끝을 구멍에서 15 cm 넣고 시작). 원본을 고치면 이 파일도 다시 만들 것.
+# 다른 점은 둘: trocar_depth 0.10 -> 0.15 (집게 끝을 구멍에서 15 cm 넣고 시작),
+#           /left 블록 ne_t_ee_z -0.317 -> -0.265 (2026-11-23 왼팔에도 엔도리스트, 아래 /left 블록 설명).
+# 원본을 고치면 이 파일도 다시 만들 것.
 
 # Controller manager configuration for the JOINT VELOCITY laparoscopic controller.
 #
@@ -230,8 +232,11 @@
     base_frame: "left_fr3_link0"
     trocar_frame: "left_trocar"
     tip_frame: "left_tool_tip"
-    # 왼팔 = 그리퍼. 플랜지→팁 517 mm.
-    ne_t_ee_z: -0.317
+    # 2026-11-23 왼팔에도 엔도리스트 (오른팔과 같은 기구 / 같은 장착이라고 보고 같은 값을 넣었다):
+    #   Desk (172.16.0.3) F_T_NE 가 오른팔과 같아야 한다 = (0.1078, -0.2457, 0.064) m, rpy (-90, 0, 45).
+    #   실제 팁은 거기서 샤프트를 따라 0.265 m 더. Desk 값이 다르면 이 숫자도 틀린다 (구멍 자리가 어긋난다).
+    #   예전 그리퍼 (플랜지→팁 517 mm, Desk F_T_NE z = 0.2) 로 되돌리면 -0.317.
+    ne_t_ee_z: -0.265
 
 /right/laparo_joint_velocity_controller:
   ros__parameters:

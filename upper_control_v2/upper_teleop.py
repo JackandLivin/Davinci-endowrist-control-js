@@ -1,6 +1,7 @@
-"""upper_teleop.py  -  Touch X 펜 하나 -> 상위 제어기 -> FR3 오른팔 + 엔도리스트 손목 (노드 하나)
+"""upper_teleop.py  -  Touch X 펜 하나 -> 상위 제어기 -> FR3 한 팔 + 엔도리스트 손목 (노드 하나, 팔마다 하나씩)
 
-    ./run_upper_right.sh                          ROS 환경을 잡고 이 파일을 띄운다
+    ./run_upper_right.sh                          오른팔: ROS 환경을 잡고 이 파일을 띄운다
+    ./run_upper_left.sh                           왼팔: 같은 파일에 --arm left (옵션은 아래와 같다)
     ./run_upper_right.sh --scale 1                위치 1:1 (기본 1/3)
     ./run_upper_right.sh --retreat 0.015          시작 깊이에서 뒤로 뺄 수 있는 양 (기본 1.5 cm)
     ./run_upper_right.sh --mount-roll 90          장착각
@@ -25,11 +26,32 @@
     안전 정지가 걸리면 그 자리에 서고 펜 제어가 꺼진다 -> 원인을 보고 다시 켠 뒤 앞 버튼.
 
 시작 조건 (FR3 제어기를 띄우기 전에)
-    집게 끝을 구멍에서 15 cm 넣고, 손목은 곧게 편다 (Pitch / Yaw 0). 제어기는 ./run_fr3_right_15cm.sh 로
-    (trocar_depth 0.15). 창에 '시작 깊이' 가 15 cm 로 나오는지 볼 것.
+    집게 끝을 구멍에서 15 cm 넣고, 손목은 곧게 편다 (Pitch / Yaw 0). 제어기는 ./run_fr3_<팔>_15cm.sh
+    (또는 ./run_fr3_both_15cm.sh) 로 (trocar_depth 0.15). 창에 '시작 깊이' 가 15 cm 로 나오는지 볼 것.
 
-run_teleop_right.sh(touch_teleop_node), fr3_endowrist.py, ../Endowrist/run_endowrist_right.sh 와 같이 띄우지 말 것
-(띄우면 시작할 때 '다른 노드가 이미 이 팔을 몬다' 로 거부한다).
+외부 목표 (정책) - 2026-11-23
+    창의 [외부 목표 제어 켜기 (F3)] 를 누르면 펜 대신 바깥 프로그램이 준 집게 끝 목표를 따라간다
+    (ext_link.py 의 목표 블록 /dev/shm/endowrist_ext_target_<팔>, 예: Gr00t-H 의 정책 실행기).
+    거치대 방향 맞춤 없이 지금 자세에서 이어가고, 목표가 지금 자리 근처에서 시작해야 넘겨받는다.
+    그동안 앞(검은) 버튼 = 작업자 정지 (그 자리에 선다, 종료 아님). 다시 누르면 [F3] 꺼짐 = 펜으로 돌아간다.
+    제어기 상태(집게 끝 실측, 구멍 한계, 정지 이유)는 늘 상태 블록 /dev/shm/endowrist_ext_state_<팔> 로 나간다.
+    --no-ext 로 둘 다 끈다.
+
+좌표 고정 / 복구 - 2026-11-23 (창의 키, 또는 바깥에서 명령 블록으로: python3 ext_link.py send lock|unlock|restore)
+    좌표 고정 (F3 와 같다)   펜 추종을 끊고 그 자리에 선다. 펜을 움직여도 안 따라간다. 여기서 정책이 시작한다.
+    고정 해제               펜으로 돌아간다 (거치대 맞춤 없이). 앞 버튼을 누르면 그 자리를 새 원점으로 다시 추종.
+    복구 (F4)               펜 제어를 **처음 켜기 전** 자리로: 손목 각 (곧게) + FR3 팁 자리 + FR3 롤. 20 mm/s, 30 도/s.
+                            다 가면 꺼진다. 안전 정지로 꺼진 뒤에도 된다. 복구 중 앞 버튼 = 정지.
+
+팔마다 다른 것 (--arm right | left)
+    FR3 이름공간 /<팔>/laparo_joint_velocity_controller, 펜 블록 (right = touch_bridge_right, left = touch_bridge),
+    손목 보드와 캘리브레이션 (../arm_<팔>.py), 외부 목표 / 상태 블록 이름 (..._<팔>), 기록 파일 이름.
+    제어 계산 (coordinator.py) 과 옵션 기본값은 양팔 같다. 두 FR3 베이스는 같은 방향으로 놓여 있어 (둘 다 yaw +90도)
+    펜 -> 베이스 축 대응도 같다. 장착각 (--mount-roll 180) 은 오른팔 실기에서 확인한 값이다 - 왼팔 기구가 같은
+    방향으로 달려 있지 않으면 왼팔만 다른 값을 줘야 한다.
+
+같은 팔을 모는 예전 노드 (touch_teleop_node = ../run_teleop_right.sh, fr3_endowrist.py = ../run_endowrist_right.sh) 와 같이 띄우지 말 것
+(띄우면 시작할 때 '다른 노드가 이미 이 팔을 몬다' 로 거부한다). 다른 팔의 제어기와는 같이 띄워도 된다.
 
 기록
     매 틱(200 Hz) 펜 / 집게 목표 / FR3 명령과 실측 / 손목 명령과 실측 / 롤 나눔을 CSV 로 남긴다
@@ -68,14 +90,16 @@ from types import SimpleNamespace
 
 import numpy as np
 
+import ext_link
 import new_axis_slider as base
-from coordinator import Command, Coordinator, Fr3State, Geometry, Split
+from coordinator import Command, Coordinator, ExtTarget, Fr3State, Geometry, Split
 from fr3_endowrist import BTN_BACK, PenApp, Rot, ShmPen
 from new_axis_slider import AXES
 
 TT_PATH = os.path.expanduser("~/Rosota-FR3-Control/ros2_ws/install/laparo_twist_controller/"
                              "lib/laparo_twist_controller/touch_teleop_node.py")
-ARM = "right"
+ARM = base.ARM                 # arm_config 가 고른 팔 (--arm / ENDOWRIST_ARM, 기본 right)
+SHM_DEFAULT = {"left": "touch_bridge", "right": "touch_bridge_right"}   # laparo_dual.launch.py ARMS 와 같은 값
 CONTROLLER = "laparo_joint_velocity_controller"
 TIP_STALE_S = 0.2              # 이보다 오래된 tip_pose 는 끊긴 것으로 보고 손목을 세운다
 J7_STALE_S = 0.2               # 이보다 오래된 joint_states 는 모르는 것으로 (롤 넘김 멈춤)
@@ -129,7 +153,11 @@ class CsvLog:
             + [f"meas_{a}" for a in ("roll", "pitch", "yaw", "grip")]
             + ["roll_twist", "roll_rate", "roll_hold", "j7", "governor", "margin",
                "fr3_err", "v_cmd", "rate_limited", "wrist_speed", "tip_age",
-               "pen_age", "v_pen", "pivot_req", "depth_req", "ws_limited", "tip_pivot", "tip_depth", "trip"])
+               "pen_age", "v_pen", "pivot_req", "depth_req", "ws_limited", "tip_pivot", "tip_depth", "trip"]
+            # 외부 목표 (2026-11-23, 끝에 붙였다 - 앞 열의 자리는 그대로): 누가 몰았나, 바깥이 준 목표
+            + ["source", "ext_active", "ext_age", "ext_counter"]
+            + [f"ext_{a}" for a in "xyz"] + [f"ext_q{a}" for a in "xyzw"] + ["ext_grip"]
+            + [f"jaw_{a}" for a in "xyz"] + [f"jaw_q{a}" for a in "xyzw"] + ["restoring"])
 
     def __init__(self, path: str):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -214,6 +242,13 @@ class EndowristTeleop(tt.TouchTeleop):
         self.posture_t = -math.inf
         self.trocar: np.ndarray | None = None    # 제어기 trocar_pose (래치)
         self.trip_logged = ""
+        self.want_source: str | None = None      # 창이 넣는다: 집게 목표를 누가 주나 ("pen" / "ext")
+        self.want_restore = False                # 창이 넣는다: 복구 시작
+        self.cmd_in = ext_link.CmdReader(ARM) if opt.ext else None      # 바깥 -> 한 번짜리 명령 (창이 읽는다)
+        self.ext_in = ext_link.TargetReader(ARM) if opt.ext else None    # 바깥 -> 목표
+        self.ext_out = ext_link.StateWriter(ARM) if opt.ext else None    # 상태 -> 바깥
+        self.ext_raw: ext_link.Target | None = None
+        self.n_tick = 0
         super().__init__(args)
         self.create_subscription(PoseStamped, f"/{ARM}/{CONTROLLER}/trocar_pose", self._on_trocar,
                                  QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL))
@@ -282,6 +317,16 @@ class EndowristTeleop(tt.TouchTeleop):
             self.enabled = False
             self.want_enable = None
 
+    def request_restore(self) -> None:
+        """복구 (펜 제어를 처음 켜기 전 자리로). 다음 틱에 시작한다."""
+        with self.lock:
+            self.want_restore = True
+
+    def request_source(self, source: str) -> None:
+        """집게 목표를 누가 주나: "pen" (Touch) / "ext" (바깥 프로그램). 다음 틱에 바뀐다."""
+        with self.lock:
+            self.want_source = source
+
     def put_wrist_state(self, req: dict, meas: dict | None, speed: float) -> None:
         with self.lock:
             self.wrist_q, self.wrist_meas, self.wrist_speed = dict(req), meas, speed
@@ -302,10 +347,19 @@ class EndowristTeleop(tt.TouchTeleop):
         now = time.monotonic()
         with self.lock:
             want, self.want_enable = self.want_enable, None
+            src, self.want_source = self.want_source, None
+            restore, self.want_restore = self.want_restore, False
             enabled, session = self.enabled, self.session
             wrist_q, meas, speed = dict(self.wrist_q), self.wrist_meas, self.wrist_speed
+        if src is not None:                      # 켜기보다 먼저: 외부 목표로 켜면 거치대 맞춤을 하지 않는다
+            self.coord.set_source(src)
         if want is not None:
             self.coord.enable(want)
+        if restore:
+            ok = self.coord.restore()
+            self.get_logger().info("복구 시작 - 펜 제어를 처음 켜기 전 자리로 "
+                                   f"(팁 {np.round(self.coord.home_p, 4).tolist()}, 손목 {self.coord.home_q})"
+                                   if ok else "복구할 자리가 없습니다 (아직 한 번도 켜지 않았다)")
         if not enabled and self.coord.enabled:
             self.coord.disable()
 
@@ -316,9 +370,19 @@ class EndowristTeleop(tt.TouchTeleop):
         front, back = bool(buttons & self.clutch_mask), bool(buttons & BTN_BACK)
         pen_age = self._pen_age()
         was = self.coord.clutch
-        cmd = self.coord.step(now, position, rotation, front, back, fr3, wrist_q, speed, pen_age)
+        ext = None
+        if self.ext_in is not None:
+            self.ext_raw = raw = self.ext_in.read()
+            if raw is not None:
+                ext = ExtTarget(p=raw.p, W=ext_link.matrix_from_quat(raw.q), grip=raw.grip,
+                                age=time.time() - raw.stamp, active=raw.active)
+        cmd = self.coord.step(now, position, rotation, front, back, fr3, wrist_q, speed, pen_age, ext=ext)
 
-        if cmd.clutch and not was:
+        if cmd.clutch and not was and self.coord.source == "ext":
+            self.get_logger().info(
+                f"외부 목표 추종 시작  집게 끝 {np.round(self.coord.ext_p, 4).tolist()}  "
+                f"구멍 {cmd.info['rcm_src']}, 시작 깊이 {cmd.info['depth_start'] * 100:.1f} cm")
+        elif cmd.clutch and not was:
             self.get_logger().info(
                 f"추종 시작 (원점 묶음)  제어점 {np.round(self.coord.anchor_cp, 4).tolist()}  "
                 f"펜 -z -> {np.round(self.coord.a_map @ [0, 0, -1.0], 3).tolist()}  "
@@ -335,10 +399,43 @@ class EndowristTeleop(tt.TouchTeleop):
         with self.lock:
             self.cmd, self.cmd_session = cmd, session
         self._publish(-self.tip_rotation[:, 2], cmd.roll_hold)
+        jaw_p, jaw_W = self._ext_state(cmd, fr3, wrist_q, meas, enabled)
         if self.log is not None:
-            self._log(now, cmd, fr3, position, rotation, front, back, wrist_q, meas, speed, pen_age)
+            self._log(now, cmd, fr3, position, rotation, front, back, wrist_q, meas, speed, pen_age, ext, jaw_p, jaw_W)
 
-    def _log(self, now, cmd: Command, fr3: Fr3State, pos, rot, front, back, gui, meas, speed, pen_age) -> None:
+    def _ext_state(self, cmd: Command, fr3: Fr3State, wrist_q: dict, meas: dict | None, enabled: bool):
+        """집게 끝 실측 (FR3 팁 실측 + 손목 각) 을 계산해 상태 블록에 쓴다. (집게 끝, 집게 자세)."""
+        c, g, i = self.coord, self.coord.geom, cmd.info
+        self.n_tick += 1
+        q = meas or c.wrist_out or wrist_q       # 서보 실측이 없으면 (시뮬 / 폴링 전) 명령으로
+        W = g.jaw(fr3.R, q)
+        jaw_p = fr3.p + g.offset(W, fr3.R, 1.0)
+        if self.ext_out is None:
+            return jaw_p, W.m
+        W_c = c.W_des if c.W_des is not None else g.jaw(fr3.R, c.wrist_out or wrist_q)
+        cmd_p = c.p_cp if (c.p_cp is not None and c.source == "ext") else cmd.p_cmd + g.offset(W_c, fr3.R, 1.0)
+        flags = ((ext_link.F_ENABLED if c.enabled else 0) | (ext_link.F_FOLLOWING if cmd.clutch else 0)
+                 | (ext_link.F_SOURCE_EXT if c.source == "ext" else 0) | (ext_link.F_TRIPPED if i["trip"] else 0)
+                 | (ext_link.F_WRIST_MEAS if meas is not None else 0)
+                 | (ext_link.F_SERVO if getattr(self, "servo_live", False) else 0)
+                 | (ext_link.F_RESTORING if i["restoring"] else 0) | (ext_link.F_HOME if i["has_home"] else 0)
+                 | (ext_link.F_RESTORED if i["restored"] else 0))
+        wq = c.wrist_out or wrist_q
+        self.ext_out.put(ext_link.State(
+            stamp=time.time(), flags=flags, tick=self.n_tick,
+            jaw_p=jaw_p, jaw_q=ext_link.quat_from_matrix(W.m), grip=float(q.get("Grip", c.grip)),
+            cmd_p=cmd_p, cmd_q=ext_link.quat_from_matrix(W_c.m),
+            tip_p=fr3.p, tip_q=ext_link.quat_from_matrix(fr3.R),
+            trocar=c.p_rcm, axis0=c.u_start, depth=i["tip_depth"], pivot=i["tip_pivot"],
+            depth_min=c.depth_min, depth_max=c.split.depth_max, pivot_max=c.split.pivot_max,
+            governor=1.0 if fr3.governor is None else fr3.governor, fr3_err=i["fr3_err"],
+            wrist=np.array([wq["Roll"], wq["Pitch"], wq["Yaw"], wq.get("Grip", c.grip)]),
+            wrist_meas=np.array(_ax(meas)) if meas is not None else np.zeros(4),
+            trip=i["trip"] or i["ext_note"]))
+        return jaw_p, W.m
+
+    def _log(self, now, cmd: Command, fr3: Fr3State, pos, rot, front, back, gui, meas, speed, pen_age,
+             ext: ExtTarget | None = None, jaw_p=None, jaw_W=None) -> None:
         c, i = self.coord, cmd.info
         raw = i["req_raw"]
         self.log.row(
@@ -352,7 +449,12 @@ class EndowristTeleop(tt.TouchTeleop):
                "" if self.margin is None else self.margin, i["fr3_err"], i["v_cmd"],
                int(i["rate_limited"]), float(speed), fr3.age,
                pen_age, i["v_pen"], i["pivot_req"], i["depth_req"], int(i["ws_limited"]),
-               i["tip_pivot"], i["tip_depth"], i["trip"]])
+               i["tip_pivot"], i["tip_depth"], i["trip"]]
+            + [c.source, "" if ext is None else int(ext.active), "" if ext is None else ext.age,
+               "" if self.ext_raw is None else self.ext_raw.counter]
+            + _v(None if ext is None else ext.p) + _q(None if ext is None else ext.W)
+            + ["" if ext is None else float(ext.grip)]
+            + _v(jaw_p) + _q(jaw_W) + [int(i["restoring"])])
 
 
 # ---- 창 (손목 서보 루프 + 표시) ------------------------------------------------------
@@ -362,8 +464,101 @@ class TeleopApp(PenApp):
         self.stop_flag = stop_flag
         self.closing = False
         self.info: dict = {}
+        self.source = "pen"                      # 지금 집게 목표를 주는 쪽 ("pen" / "ext"). 꺼져 있으면 늘 pen
         super().__init__(root, pen, pen_note)
-        root.title("Touch X -> 상위 제어기 -> FR3 + 엔도리스트 (Linux)")
+        root.title(f"[{ARM}] Touch X / 외부 목표 -> 상위 제어기 -> FR3 + 엔도리스트 (Linux)")
+        root.bind("<F3>", lambda _e: self.ext_toggle())
+        root.bind("<F4>", lambda _e: self.restore())
+        # Gr00t-H 콘솔과 같은 키도 받는다 (어느 창에 포커스가 있든 같은 키가 먹게): F5 고정, F6 해제, F9 복구
+        root.bind("<F5>", lambda _e: self.lock())
+        root.bind("<F6>", lambda _e: self.unlock())
+        root.bind("<F9>", lambda _e: self.restore())
+
+    def _build(self) -> None:
+        super()._build()
+        if self.node.opt.ext:                    # 펜 줄 옆에 [외부 목표 제어] 버튼
+            self.ext_btn = tk.Button(self.pen_btn.master, text="외부 목표 제어 켜기 (F3)", command=self.ext_toggle)
+            self.ext_btn.pack(side="left", padx=(8, 0), after=self.pen_btn)
+        self.restore_btn = tk.Button(self.pen_btn.master, text="복구 (F4)", bg="#ffb0b0", command=self.restore)
+        self.restore_btn.pack(side="left", padx=(8, 0), after=getattr(self, "ext_btn", self.pen_btn))
+
+    def _ext_look(self, on: bool) -> None:
+        if getattr(self, "ext_btn", None) is not None:
+            if on:
+                self.ext_btn.config(text="외부 목표 제어 끄기 (F3)", relief="sunken", bg="#ffd27f")
+            else:
+                self.ext_btn.config(text="외부 목표 제어 켜기 (F3)", relief="raised", bg=self.root.cget("bg"))
+
+    # -- 좌표 고정 / 고정 해제 / 복구 (창의 키, 또는 바깥의 명령 블록) --
+    def lock(self) -> None:
+        """좌표 고정: 펜 추종을 끊고 그 자리에 서서 외부 목표를 기다린다 (꺼져 있으면 맞춤 없이 켠다)."""
+        if not self.node.opt.ext:
+            return
+        if not (self.armed and self.source == "ext"):
+            self.ext_toggle()
+        if self.armed and self.source == "ext":
+            self.status.set("좌표 고정 - 이 자리에 섭니다 (펜을 움직여도 따라가지 않음). 정책 목표를 기다립니다. 앞 버튼 = 정지")
+
+    def unlock(self) -> None:
+        """고정 해제: 켜진 채로 펜으로 돌아간다 (거치대 맞춤 없음). 앞 버튼을 누르면 그 자리에서 다시 추종."""
+        if self.armed and self.source == "ext":
+            self.source = "pen"
+            self.node.request_source("pen")
+            self._ext_look(False)
+            self.status.set("고정 해제 - 펜 제어 켜짐. 앞 버튼을 누르면 이 자리를 새 원점으로 다시 추종합니다")
+
+    def restore(self) -> None:
+        """복구: 펜 제어를 처음 켜기 전 자리로 (손목 각, FR3 팁, FR3 롤). 꺼져 있으면 (안전 정지 뒤 등) 켜고 한다."""
+        self.source = "ext"                      # 펜도 정책 목표도 보지 않게 (복구 중에는 어느 쪽도 안 본다) + 맞춤 없이 켜기
+        self.node.request_source("ext")
+        if not self.armed:
+            self._pen_arm()
+            if not self.armed:                   # 토크 꺼짐 / 펜 오류로 켜지 못했다 -> 손목을 못 움직인다
+                self.source = "pen"
+                self.node.request_source("pen")
+                self.status.set("복구 불가 - " + self.status.get())
+                return
+        self._ext_look(False)
+        self.node.request_restore()
+        self.status.set("복구 중 - 펜 제어를 처음 켜기 전 자리로 돌아갑니다. 팔 주변을 비우세요. 앞 버튼 = 정지")
+
+    def _poll_command(self) -> None:
+        r = self.node.cmd_in
+        code = r.poll() if r is not None else None
+        if code is None:
+            return
+        name = {ext_link.CMD_LOCK: "좌표 고정", ext_link.CMD_UNLOCK: "고정 해제", ext_link.CMD_RESTORE: "복구"}.get(code)
+        self.node.get_logger().info(f"바깥에서 온 명령: {name or code}")
+        {ext_link.CMD_LOCK: self.lock, ext_link.CMD_UNLOCK: self.unlock, ext_link.CMD_RESTORE: self.restore}.get(
+            code, lambda: None)()
+
+    # -- 외부 목표 (정책) 켜기 / 끄기 --
+    def ext_toggle(self) -> None:
+        if not self.node.opt.ext:
+            return
+        if self.armed and self.source == "ext":
+            self._pen_stop()                     # 그 자리에 서고 펜으로 돌아간다 (펜은 [펜 제어 켜기] 후 앞 버튼)
+            self.status.set("외부 목표 제어 끔 - 그 자리에 섭니다")
+            return
+        if self.armed:                           # 펜으로 몰던 중: 켜진 채로 넘긴다 (그 자리에 서서 목표를 기다린다)
+            self.source = "ext"
+            self.node.request_source("ext")
+        else:
+            self.source = "ext"                  # _pen_arm -> request_enable 보다 먼저 (거치대 맞춤을 건너뛴다)
+            self.node.request_source("ext")
+            self._pen_arm()
+            if not self.armed:                   # 토크 꺼짐 등으로 켜지 못했다
+                self.source = "pen"
+                self.node.request_source("pen")
+                return
+        self.ext_btn.config(text="외부 목표 제어 끄기 (F3)", relief="sunken", bg="#ffd27f")
+        self.status.set("외부 목표 제어 켜짐 - 바깥 프로그램(정책)의 목표를 따라갑니다. 앞(검은) 버튼 = 정지")
+
+    def pen_toggle(self) -> None:
+        if not self.armed:
+            self.source = "pen"
+            self.node.request_source("pen")
+        super().pen_toggle()
 
     def _connect(self) -> None:
         super()._connect()
@@ -382,6 +577,14 @@ class TeleopApp(PenApp):
 
     def _pen_stop(self) -> None:
         self.node.request_disable()              # FR3 는 다음 틱에 놓은 것으로 보고 그 자리에 선다
+        self.node.request_source("pen")          # 꺼지면 늘 펜으로 (다시 켤 때 무엇으로 켜는지가 분명하게)
+        if self.armed:                           # 왜 꺼졌는지 터미널 / 기록에도 남긴다 (창의 상태 줄은 곧 바뀐다)
+            src = self.source
+            self.root.after_idle(lambda: self.node.get_logger().info(
+                f"제어 꺼짐 ({'외부 목표' if src == 'ext' else '펜'}) - {self.status.get()}"))
+        self.source = "pen"
+        if getattr(self, "ext_btn", None) is not None:
+            self.ext_btn.config(text="외부 목표 제어 켜기 (F3)", relief="raised", bg=self.root.cget("bg"))
         super()._pen_stop()
 
     # -- 주기 --
@@ -398,12 +601,25 @@ class TeleopApp(PenApp):
         ax = base.axes_from_motors([base.deg_of(i, p) for i, p in enumerate(self.pos)])
         return None if ax is None else dict(zip(AXES, ax))
 
+    def _pen_tick(self) -> None:
+        self.node.servo_live = bool(self.bus) and all(self.torque)   # 상태 블록: 손목이 실제로 도나 (시뮬 / 토크 꺼짐 아님)
+        self._poll_command()
+        if not self.armed:                       # 꺼져 있어도 서보 실측은 넘긴다 (상태 블록의 집게 끝 실측)
+            self.node.put_wrist_state(self.req, self._measured(), self.max_step_s)
+        super()._pen_tick()
+
     def _pen_drive(self, s, now: float) -> None:
         self.node.put_wrist_state(self.req, self._measured(), self.max_step_s)
         cmd = self.node.wrist_command()
         if cmd is not None and cmd.info["quit"]:
             self.status.set("앞 버튼 두 번째 - 종료합니다 (Ctrl-C 와 같음). 손목 원점 -> FR3 시작 자세로 복귀.")
             self.stop_flag["now"] = True         # 다음 창 틱에서 _close -> main 이 복귀(park) 후 종료
+            return
+        if cmd is not None and cmd.info["restored"]:
+            self.info = cmd.info
+            self._pen_stop()                     # 다 돌아왔다 - 펜 제어를 켜기 전 상태 (꺼짐)
+            self.status.set("복구 완료 - 펜 제어를 켜기 전 자리입니다 (꺼짐). 다시 하려면 [펜 제어 켜기]")
+            self.node.get_logger().info("복구 완료")
             return
         if cmd is not None and cmd.info["trip"]:
             self.info = cmd.info
@@ -442,7 +658,12 @@ class TeleopApp(PenApp):
             self._update_goal()
 
     def _pen_show(self, s) -> None:
-        state = ("추종 중" if self.clutch else "켜짐 (앞 버튼 = 시작)") if self.armed else "꺼짐"
+        if self.info.get("restoring") and self.armed:
+            state = "복구 중"
+        elif self.source == "ext":
+            state = "외부 목표 추종 중" if self.clutch else "좌표 고정 (외부 목표 대기)"
+        else:
+            state = ("추종 중" if self.clutch else "켜짐 (앞 버튼 = 시작)") if self.armed else "꺼짐"
         self.pen_line.set(f"[{state}]  펜 x{s.pos[0]:+7.1f} y{s.pos[1]:+7.1f} z{s.pos[2]:+7.1f} mm"
                           f"   버튼 앞{int(s.front)} 뒤{int(s.back)}   Grip {self.pen_grip:5.1f}"
                           f"   손목 남은 오차 {max(abs(self.goal[a] - self.q[a]) for a in AXES):4.1f}도")
@@ -500,8 +721,22 @@ def home_wrist(app: TeleopApp, root: tk.Tk, timeout: float = 6.0) -> bool:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", default=None, help="서보 시리얼 포트. 없으면 엔도리스트 보드 고정 경로 / 하나일 때 자동")
-    ap.add_argument("--shm", default="touch_bridge_right", help="touch_bridge 공유 메모리 이름")
+    # --arm 은 arm_config (new_axis_slider 를 부를 때) 가 먼저 읽고 sys.argv 에서 뺀다. 그래서 여기 기본값이
+    # 그 팔이어야 한다 ("right" 로 두면 --arm left 가 오른팔 토픽을 몬다 - 2026-11-23 에 고침).
+    ap.add_argument("--arm", choices=("left", "right"), default=base.ARM,
+                    help="어느 팔 (기본 right, ENDOWRIST_ARM 으로도). 서보는 그 팔 보드 경로가 있을 때만 연다 "
+                         "(arm_<팔>.py 의 PORT_LINUX 또는 arm_<팔>.json)")
+    ap.add_argument("--port", default=None, help="서보 시리얼 포트. 없으면 이 팔 보드 고정 경로 (arm_<팔>.json / 오른팔 기본값)")
+    sv = ap.add_argument_group("손목 서보 보호 (new_axis_slider 의 값을 이 실행에서만 바꾼다)")
+    sv.add_argument("--torque-limit", type=int, default=500,
+                    help="서보 최대 허용 토크 0~1000 (슬라이더 기본 375. 2026-11-24 에 여기 기본을 500 으로 올림)")
+    sv.add_argument("--load-abort", type=int, default=420,
+                    help="순간 부하가 이걸 넘으면 전 모터 토크 OFF (슬라이더 기본 300. 여기 기본 420)")
+    sv.add_argument("--load-sustain", type=int, default=340,
+                    help="이 부하가 2 초 이어지면 전 모터 토크 OFF (슬라이더 기본 240. 여기 기본 340)")
+    ap.add_argument("--no-servo", dest="servo", action="store_false",
+                    help="손목 서보 포트를 열지 않는다 (창은 시뮬 모드). 가짜 리그 리허설용 (run_fake_upper.sh)")
+    ap.add_argument("--shm", default=None, help="touch_bridge 공유 메모리 이름 (기본: left=touch_bridge, right=touch_bridge_right)")
     ap.add_argument("--scale", type=float, default=1.0 / 3.0, help="펜 -> 집게 끝 이동 배율 (기본 1/3, 모든 방향)")
     ap.add_argument("--no-align-start", dest="align_start", action="store_false",
                     help="거치대 기준을 끈다 (누른 순간 자세에서 바로 상대 추종, v1 과 같음)")
@@ -558,10 +793,37 @@ def main() -> None:
     s.add_argument("--wrist-speed", type=float, default=float(base.MAX_STEP_S_HARD),
                    help=f"손목 궤적 속도 상한 [step/s] (가장 많이 도는 모터). 기본 {base.MAX_STEP_S_HARD:.0f} (창 슬라이더 최대), "
                         f"최대 {base.SERVO_SPEED} (서보 속도 그물). 창 슬라이더로도 바꿀 수 있다")
-    ap.add_argument("--log", default="auto", help="CSV 기록 경로. auto = logs/coord_날짜_시각.csv, none = 안 남김")
+    e = ap.add_argument_group("외부 목표 (정책) - coordinator.py 의 Split.ext_*")
+    e.add_argument("--no-ext", dest="ext", action="store_false",
+                   help="외부 목표 입력과 상태 블록을 끈다 ([외부 목표 제어] 버튼도 없다)")
+    e.add_argument("--ext-v-max", type=float, default=d.ext_v_max, help="외부 목표: 집게 끝 목표 속도 상한 [m/s]")
+    e.add_argument("--ext-w-max", type=float, default=d.ext_w_max, help="외부 목표: 집게 자세 목표 속도 상한 [도/s]")
+    e.add_argument("--ext-grip-rate", type=float, default=d.ext_grip_rate, help="외부 목표: Grip 속도 상한 [도/s]")
+    e.add_argument("--ext-stale", type=float, default=d.ext_stale, help="외부 목표가 이보다 오래되면 정지 [s]")
+    e.add_argument("--ext-engage-pos", type=float, default=d.ext_engage_pos,
+                   help="넘겨받을 때 목표가 지금 집게 끝에서 이보다 멀면 받지 않는다 [m]")
+    e.add_argument("--ext-engage-rot", type=float, default=d.ext_engage_rot, help="같은 뜻, 자세 [도]")
+    ap.add_argument("--log", default="auto",
+                    help="CSV 기록 경로. auto = $ENDOWRIST_SESSION_DIR/coord_<팔>_시각.csv (세션이 있으면), "
+                         "없으면 logs/coord_날짜_시각.csv. none = 안 남김")
     ap.add_argument("--no-park", dest="park", action="store_false", help="종료할 때 FR3 를 시작 자세로 되돌리지 않는다")
     ap.add_argument("--park-timeout", type=float, default=40.0)
     opt = ap.parse_args()
+    if opt.arm != base.ARM:                      # arm_config 가 못 읽은 꼴로 들어왔다 (값이 서로 다른 팔 것이 된다)
+        ap.error(f"--arm {opt.arm} 이지만 불러온 캘리브레이션은 {base.ARM} 팔 것입니다. "
+                 f"`--arm {opt.arm}` 를 띄어 쓰거나 ENDOWRIST_ARM={opt.arm} 으로 주세요")
+    if opt.shm is None:
+        opt.shm = SHM_DEFAULT[ARM]
+    servo_ok, arm_note = base.load_arm(ARM)      # 팔별 보드 경로 / calib (RANGE 등을 제자리에서 바꾼다)
+    if not (0 < opt.load_sustain <= opt.load_abort <= opt.torque_limit <= 1000):
+        ap.error("0 < --load-sustain <= --load-abort <= --torque-limit <= 1000 이어야 합니다")
+    base.TORQUE_LIMIT, base.LOAD_ABORT, base.LOAD_SUSTAIN = opt.torque_limit, opt.load_abort, opt.load_sustain
+    print(f"[{ARM}] 손목 서보: 토크 상한 {base.TORQUE_LIMIT}, 순간 부하 차단 {base.LOAD_ABORT}, "
+          f"지속 부하 차단 {base.LOAD_SUSTAIN} ({base.LOAD_SUSTAIN_S:g} 초)")
+    if not opt.servo:
+        servo_ok, arm_note = False, "--no-servo: 손목 서보를 열지 않습니다 (시뮬)."
+    print(f"[{ARM}] shm {opt.shm}, 보드 {base.LINUX_PORT if servo_ok else '-'}"
+          + (f", {arm_note}" if arm_note else ""))
 
     geom = Geometry(mount_roll=opt.mount_roll, tip_to_pitch=opt.tip_to_pitch,
                     pitch_to_yaw=opt.pitch_to_yaw, yaw_to_jaw=opt.yaw_to_jaw)
@@ -573,17 +835,24 @@ def main() -> None:
                   depth_max=opt.depth_max, stop_pen_jump=opt.stop_pen_jump, stop_pen_speed=opt.stop_pen_speed,
                   stop_fr3_err=opt.stop_fr3_err, map_roll=opt.map_roll,
                   align_start=opt.align_start, align_time=opt.align_time,
-                  dock_open="" if opt.dock_open == "none" else opt.dock_open, follow_ref=opt.follow_ref)
+                  dock_open="" if opt.dock_open == "none" else opt.dock_open, follow_ref=opt.follow_ref,
+                  ext_v_max=opt.ext_v_max, ext_w_max=opt.ext_w_max, ext_grip_rate=opt.ext_grip_rate,
+                  ext_stale=opt.ext_stale, ext_engage_pos=opt.ext_engage_pos, ext_engage_rot=opt.ext_engage_rot)
     coord = Coordinator(geom, split, scale=opt.scale, map_frame=opt.map_frame, tip_stale=TIP_STALE_S)
     log = None
     if opt.log != "none":
-        path = (os.path.join(LOG_DIR, time.strftime("coord_%Y%m%d_%H%M%S.csv")) if opt.log == "auto"
-                else os.path.expanduser(opt.log))
+        sess = os.environ.get("ENDOWRIST_SESSION_DIR", "")       # 세션 폴더가 있으면 그 안에 (다른 기록과 한데)
+        if opt.log != "auto":
+            path = os.path.expanduser(opt.log)
+        elif sess and os.path.isdir(sess):
+            path = os.path.join(sess, time.strftime(f"coord_{ARM}_%Y%m%d_%H%M%S.csv"))
+        else:
+            path = os.path.join(LOG_DIR, time.strftime("coord_%Y%m%d_%H%M%S.csv"))
         log = CsvLog(path)
     servo_log = ServoLog(log.path[:-4] + "_servo.csv") if log is not None else None
 
     ns = f"/{ARM}/{CONTROLLER}"
-    targs = SimpleNamespace(                     # touch_teleop_node --arm right --roll-scale 0 과 같은 값
+    targs = SimpleNamespace(                     # touch_teleop_node --arm <팔> --roll-scale 0 과 같은 값
         arm=ARM, shm=opt.shm, controller=CONTROLLER, scale=opt.scale, roll_scale=0.0,
         clutch_button="front", map_roll_offset=0.0, map_reference="tool", rate=200.0,
         vla=False, vla_rate=10.0, vla_action_steps=8, vla_anchor_source="tip", vla_clutch_pulse=False,
@@ -605,7 +874,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
-    # 다른 노드(run_teleop_right.sh 등)가 이미 이 팔을 몰고 있으면 시작하지 않는다
+    # 다른 노드(touch_teleop_node 등)가 이미 이 팔을 몰고 있으면 시작하지 않는다
     settle = time.time() + 1.5
     while rclpy.ok() and time.time() < settle and not stop["now"]:
         rclpy.spin_once(node, timeout_sec=0.05)
@@ -615,7 +884,8 @@ def main() -> None:
             node.get_logger().fatal(
                 "다른 노드가 이미 이 팔을 몰고 있습니다: "
                 + ", ".join(f"{t} (+{n})" for t, n in conflicts)
-                + "  -> run_teleop_right.sh 를 먼저 끄세요 (Ctrl-C, park 끝까지). 시작하지 않습니다.")
+                + f"  -> {ARM} 팔을 모는 다른 노드 (touch_teleop_node, 먼저 띄운 run_upper_{ARM}.sh 등) 를 먼저 "
+                  "끄세요 (Ctrl-C, park 끝까지). 시작하지 않습니다.")
         node.destroy_node()
         rclpy.shutdown()
         if log is not None:
@@ -646,7 +916,10 @@ def main() -> None:
     spinner = threading.Thread(target=spin, daemon=True)
     spinner.start()
 
-    port, why = fe.pick_port(opt.port)
+    if servo_ok:                                 # calib 없는 팔은 --port 를 줘도 열지 않는다 (남의 calib 으로 몰지 않게)
+        port, why = fe.pick_port(opt.port, auto=False)
+    else:
+        port, why = None, arm_note
     base.PORT = port or "(포트 없음)"
     speed = max(50.0, min(float(base.SERVO_SPEED), opt.wrist_speed))
     base.MAX_STEP_S = speed
@@ -679,6 +952,9 @@ def main() -> None:
             node.destroy_node()
             if rclpy.ok():
                 rclpy.shutdown()
+            for blk in (node.ext_in, node.ext_out):
+                if blk is not None:
+                    blk.close()                  # 상태 블록의 플래그를 지운다 (바깥이 제어기가 꺼진 것을 안다)
             if log is not None:
                 log.close()
                 print(f"기록: {log.path}")

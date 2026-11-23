@@ -45,6 +45,7 @@ new_axis_calib.py --arm <팔> 가 그 파일을 고쳐 쓴다. 근거와 원자�
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -69,6 +70,9 @@ from serial.tools import list_ports
 import arm_config
 ARM = arm_config.ARM
 PORT = arm_config.PORT             # 오른팔 COM3, 왼팔 COM4 (Windows). 다른 파일이 import 해도 같은 값을 쓴다
+# Linux 에서 이 팔 보드의 고정 경로 (arm_<팔>.py 의 PORT_LINUX). 미정이면 빈 문자열 -> fr3_endowrist.pick_port 가
+# 포트를 열지 않는다. (2026-11-23: 팔 나눔 때 이 이름이 빠져 Linux 쪽 fr3_endowrist / upper_teleop 가 시작에서 죽었다)
+LINUX_PORT = getattr(arm_config._m, "PORT_LINUX", None) or ""
 BAUD = 1000000
 MOTOR_IDS = [1, 2, 3, 4]           # 양팔 같음
 MOTOR_NAMES = ["Pitch", "셰프트", "왼쪽 Jaw", "오른쪽 Jaw"]
@@ -203,6 +207,55 @@ def _build_range() -> dict:
 
 
 RANGE = _build_range()
+
+
+# ---- 팔별 보드 / calib -------------------------------------------------------
+# 팔은 arm_config 가 고른다 (--arm / ENDOWRIST_ARM, 기본 right) - 위 상수는 이미 그 팔의 arm_<팔>.py 값이다.
+# Linux 로봇 PC 에서만 다른 값을 쓰고 싶으면 arm_<팔>.json 을 둔다 (git 에 넣지 않는 덮어쓰기):
+#   {"port": "/dev/serial/by-id/...", "origins": [4], "matrix": [[4]x4], "motor_limit": [[lo, hi]x4]}
+# 다른 모듈이 `from new_axis_slider import RANGE` 로 이미 잡아간 객체도 바뀌도록 제자리에서 고친다.
+ARM_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def arm_file(arm: str) -> str:
+    return os.path.join(ARM_DIR, f"arm_{arm}.json")
+
+
+def load_arm(arm: str) -> tuple[bool, str]:
+    """이 팔의 서보를 몰아도 되는가, 그리고 설명. arm_<팔>.json 이 있으면 그 값으로 덮어쓴다.
+
+    몰지 않는 경우 (호출한 쪽이 포트를 열지 않는다 - 남의 팔 값으로 기구를 몰지 않게):
+      - arm 이 arm_config 가 고른 팔과 다르다 (상수가 다른 팔 것이다)
+      - 이 팔의 Linux 보드 경로가 없다 (arm_<팔>.py 의 PORT_LINUX 도, arm_<팔>.json 의 port 도 없음)
+    """
+    global LINUX_PORT, PORT
+    if arm != ARM:
+        return False, (f"요청한 팔 {arm} 과 불러온 값의 팔 {ARM} 이 다릅니다 (--arm / ENDOWRIST_ARM 확인) - "
+                       "서보를 열지 않습니다 (시뮬).")
+    path = arm_file(arm)
+    note = ""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        origins, matrix, limit = d["origins"], d["matrix"], d["motor_limit"]
+        if len(origins) != 4 or len(matrix) != 4 or any(len(r) != 4 for r in matrix) or len(limit) != 4:
+            raise ValueError(f"{path}: origins 4개, matrix 4x4, motor_limit 4쌍이어야 합니다")
+        ORIGINS[:] = [int(v) for v in origins]
+        for i in range(4):
+            MATRIX[i][:] = [float(v) for v in matrix[i]]
+        MOTOR_LIMIT[:] = [(float(lo), float(hi)) for lo, hi in limit]
+        LIMIT[:] = [(lo + LIMIT_MARGIN_DEG, hi - LIMIT_MARGIN_DEG) for lo, hi in MOTOR_LIMIT]
+        RANGE.clear()
+        RANGE.update(_build_range())
+        if d.get("port"):
+            LINUX_PORT = d["port"]
+            if os.name != "nt":
+                PORT = LINUX_PORT
+        note = f"{os.path.basename(path)} 적용"
+    if os.name != "nt" and not LINUX_PORT:
+        return False, (f"{arm} 팔 보드 경로가 없습니다 (arm_{arm}.py 의 PORT_LINUX 또는 arm_{arm}.json 의 port) - "
+                       "서보를 열지 않습니다 (시뮬).")
+    return True, note
 
 
 def parse_sequence(text: str) -> list[tuple[dict, float]]:
