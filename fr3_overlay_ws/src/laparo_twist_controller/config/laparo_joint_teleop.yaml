@@ -1,0 +1,271 @@
+# Controller manager configuration for the JOINT VELOCITY laparoscopic controller.
+#
+# 기존 laparo_teleop.yaml 과 짝이다. 태스크 제어법칙 값은 **한 글자도 다르지 않다** —
+# RCM 서보, 게인, 제동 제약, 스무딩 필터, 가속도 캡, 롤 별도 예산, 최종 각속도 게이트,
+# 관절 한계 governor 까지 전부 같은 값이다. 그 층들은 전부 실기에서 겪은 리플렉스의
+# 흉터라서 (HANDOFF §6), 여기서 바뀌면 그 사고들이 그대로 돌아온다.
+#
+# 새로 생긴 것은 맨 아래 "IK / 자세 최적화" 블록뿐이다. 카테시안 속도 모드에서는
+# 여유자유도를 펌웨어가 시작값으로 붙잡아 버려서 (§6b) 손댈 수가 없었는데, 관절속도로
+# 내보내면 IK가 우리 것이 되므로 그 자유도가 핸들이 된다.
+
+/**:
+  controller_manager:
+    ros__parameters:
+      update_rate: 1000
+      thread_priority: 98
+
+      joint_state_broadcaster:
+        type: joint_state_broadcaster/JointStateBroadcaster
+
+      franka_robot_state_broadcaster:
+        type: franka_robot_state_broadcaster/FrankaRobotStateBroadcaster
+        state_interfaces:
+          robot_state
+
+      # 두 컨트롤러를 모두 선언해 둔다. 스포너가 부르는 쪽만 활성화되고,
+      # 둘은 서로 다른 command 인터페이스를 claim 하므로 동시에 뜰 수 없다
+      # (ros2_control 이 리소스 충돌로 거절한다). 이게 안전장치다.
+      laparo_twist_controller:
+        type: laparo_twist_controller/LaparoTwistController
+
+      laparo_joint_velocity_controller:
+        type: laparo_twist_controller/LaparoJointVelocityController
+
+/**:
+  franka_robot_state_broadcaster:
+    ros__parameters:
+      convenience_publish_rate: 100
+
+/**:
+  laparo_joint_velocity_controller:
+    ros__parameters:
+      arm_prefix: ""
+      robot_type: "fr3"
+
+      # ===================================================================
+      # 여기부터 governor 까지: laparo_teleop.yaml 과 완전히 동일한 값.
+      # 값을 고칠 일이 있으면 두 파일을 반드시 같이 고칠 것.
+      # ===================================================================
+
+      # --- trocar frame -------------------------------------------------
+      trocar_depth: 0.10
+
+      # --- tool tip definition ------------------------------------------
+      set_tcp_frame: true
+      ne_t_ee_z: -0.317
+      set_default_collision_behavior: true
+
+      # --- twist interpretation (input_mode: twist 일 때만) --------------
+      twist_reference_point: "trocar"
+
+      # --- safety -------------------------------------------------------
+      command_timeout: 0.3
+      max_linear_velocity: 0.05      # m/s at the tip
+      max_angular_velocity: 2.0      # rad/s
+      max_linear_acceleration: 0.25  # m/s^2
+      max_angular_acceleration: 1.0  # rad/s^2
+      command_smoothing_time: 0.1
+
+      # --- visualisation ------------------------------------------------
+      publish_tf: true
+      publish_rate: 200.0
+      base_frame: "fr3_link0"
+      trocar_frame: "trocar"
+      tip_frame: "tool_tip"
+
+      # --- teleop -------------------------------------------------------
+      input_mode: "pose"
+      position_gain: 6.0
+      rcm_gain: 8.0
+      roll_gain: 6.0
+      max_roll_velocity: 1.8       # rad/s
+      max_roll_acceleration: 3.5   # rad/s^2
+      max_total_angular_acceleration: 1.5
+      feedforward_gain: 0.0
+      brake_lag_margin: 0.10
+      min_depth: 0.01
+      max_depth: 0.30
+      max_total_angular_velocity: 2.0
+
+      # --- 관절 한계 governor ---------------------------------------------
+      # 자세 최적화가 관절을 한계에서 떼어놓기 때문에 이건 이제 거의 안 걸린다.
+      # 그래도 켜 둔다: governor 는 명령 twist 를 *방향을 유지한 채* 줄이는 유일한
+      # 층이고, 그 아래 관절별 클램프는 방향을 망가뜨린다.
+      joint_limit_governor: true
+      governor_activation: 0.35
+
+      # --- 종료 시 복귀 ---------------------------------------------------
+      homing_speed: 0.02
+      homing_gain: 2.0
+      homing_timeout: 30.0
+      homing_position_tolerance: 0.002
+      homing_roll_tolerance: 0.035
+      # 여기부터는 카테시안 컨트롤러에 없던 것. 관절속도 모드에서는 팁 자세뿐
+      # 아니라 **관절 형상까지** 복원할 수 있다 (§12 가 구조적 한계라고 적어둔 바로
+      # 그것이다). 널스페이스를 활성화 시점 q 쪽으로 겨눈다.
+      homing_restore_posture: true
+      homing_posture_tolerance: 0.05   # rad
+
+      # ===================================================================
+      # 여기부터 새로 생긴 것: IK / 자세 최적화
+      # ===================================================================
+
+      # q̇ = J⁺ξ 의 감쇠항 (λ²). 작게 둔다 — 특이점에서 살아남는 일은 감쇠가 아니라
+      # 아래 manipulability 항이 해야 한다. 감쇠로 때우면 팁이 명령을 안 따라간다.
+      task_damping: 0.0001
+
+      posture_optimization: true
+      # 투영된 하강방향에 곱하는 게인. [rad/s per unit gradient].
+      nullspace_gain: 5.0
+
+      # 비용함수 C(q) 의 항별 무게:
+      #   C = -manipulability_gain·log√det(JJᵀ)
+      #       + joint_limit_gain·Σ 배리어
+      #       - elbow_up_gain·elbow_up
+      manipulability_gain: 1.0
+      # 관절한계 배리어. **한계 근처에서만 깨어나야 한다.** 항상 켜져 있는 중심화
+      # 항으로 넣었더니 여유가 0.72 rad(41°)나 있는 자세에서도 계속 작동하면서
+      # manipulability 와 정반대로 당겼다 (§6b 의 널스페이스 지형 표). 관절한계는
+      # 매일의 목표가 아니라 가드다.
+      #
+      # 2026-08-15 에 이 문턱을 0.9 로 넓혀봤다. **정적 자세 측정으로는 좋아 보였지만
+      # (최소여유 +15%) 실기에서 왼팔이 나빠졌다** — 조금씩 이상한 자세로 흘러가다
+      # governor 가 물어 팔이 느려지고 멈췄다. 문턱이 넓으면 배리어가 늘 깨어 있어
+      # 자세가 계속 밀리고, 그게 정확히 §6b 가 기록한 실패 양상이다.
+      # 정적 수렴 자세만 봐서는 안 잡히고 궤적을 타야 나온다.
+      # **왼팔은 0.35 로 되돌렸다. 오른팔만 /right 블록에서 0.9 를 쓴다.**
+      joint_limit_gain: 5.0
+      posture_limit_activation: 0.35   # rad. 이보다 여유 있으면 배리어는 휴면
+      # --- 팔꿈치 방향 -------------------------------------------------
+      # **이 블록의 값은 왼팔에서 실기로 검증된 것이다. 건드리지 말 것.**
+      # 오른팔만 아래 /right 블록에서 따로 덮어쓴다.
+      #
+      # 이력: 2026-08-15 에 "팔꿈치 방향 무관"이라는 중간 판단으로 0 까지 내렸다가
+      # 실기에서 되돌렸다. 팔꿈치를 위로 드는 것이 실제로 문제를 줄인다.
+      elbow_up_gain: 1.0
+      # 로봇 base frame 기준 "위". 이 셀은 base 가 테이블 위에 yaw 만 돌아 앉아 있어
+      # base +z 가 곧 월드 +z 다. 베이스를 기울여 달면 여기를 고쳐야 한다.
+      elbow_up_axis: [0.0, 0.0, 1.0]
+
+      max_nullspace_velocity: 0.3      # rad/s. 자세 운동은 팁에 안 보이지만 링크는 움직인다
+      nullspace_smoothing_time: 0.2    # s
+      # 경사는 유한차분이라 모델 호출이 14회다. 1 kHz 전부에서 돌릴 이유가 없어
+      # 10틱마다(=100 Hz) 갱신하고 그 사이에는 붙들고 있는다. 투영은 매 틱 한다.
+      posture_update_divisor: 10
+      gradient_step: 0.0001            # rad
+      # false: 누군가 기구를 몰고 있을 때(또는 복귀 중)만 자세를 고친다.
+      # 아무도 안 잡고 있는데 팔이 혼자 자세를 바꾸는 건 환자 옆에서 공짜가 아니다.
+      posture_when_idle: false
+      # "몰고 있다"의 정의. true: 명령 스트림이 살아 있고 **클러치도 눌려 있어야** 한다
+      # (`~/roll_command` 의 clutch 비트 — 텔레옵·롤아웃 브리지·latency_excite 가 전부 보낸다).
+      # 텔레옵은 클러치를 놓은 동안에도 목표를 200 Hz 로 발행하기 때문에, 스트림 신선도만
+      # 보면 텔레옵이 떠 있는 한 항상 참이다. 예전에는 그걸 일부러 남겼다 (클러치 아웃 중의
+      # 자세 회복, README §14). 그런데 그게 곧 "손을 뗐는데 팔이 움직인다" 였다 —
+      # 2026-11-19 오른팔: 클러치를 놓은 채 6 초 동안 관절이 1 rad 넘게 갔다 (그때 팁이
+      # 32 mm 흐른 것은 그 위에 얹힌 필터 누설 탓이고 따로 고쳤다, HISTORY §23).
+      # 자세를 회복시키려면 클러치를 잡고 손을 가만히 두면 된다.
+      # false: 놓은 동안에도 자세가 움직인다 (팁은 그래도 서 있다).
+      posture_requires_clutch: true
+
+      # ===================================================================
+      # 관절 쪽 최종 방어선
+      # ===================================================================
+      # 카테시안 모드에서는 펌웨어가 IK 를 풀면서 관절 한계도 자기가 지켰다.
+      # 관절속도 모드에서는 나쁜 q̇ 이 그대로 나간다. 게다가 libfranka 의 rate
+      # limiter 는 franka_hardware 에서 꺼져 있다 (robot.hpp
+      # velocity_command_rate_limit_active_{false}) — 이 세 줄이 펌웨어 앞의 전부다.
+      #
+      # FR3 한계는 가속도 10 rad/s², 저크 5000 rad/s³ (libfranka rate_limiting.h).
+      # 아래 값은 *천장*이지 응답을 만드는 값이 아니다. 태스크 twist 는 여기 오기 전에
+      # 이미 필터와 가속도 캡을 거쳐 매끄럽다. 시뮬에서 실제 사용량은 |ddq| 8.0 중
+      # 최대치에 잠깐 닿고 |dddq| 는 4000 에 걸린다 — 즉 천장이 제 역할만 한다.
+      max_joint_acceleration: 8.0      # rad/s^2  (FR3 10)
+      max_joint_jerk: 4000.0           # rad/s^3  (FR3 5000)
+      # FR3 의 속도 상한은 상수가 아니라 관절 위치에 따라 줄어든다. 그 봉투를 우리는
+      # *측정* q 로, 펌웨어는 자기 q_d 로 계산하므로 조금 어긋난다. 그 몫.
+      velocity_envelope_scale: 0.95
+
+# ==========================================================================
+# Per-arm overrides. laparo_teleop.yaml 과 같은 규칙, 같은 INVARIANT.
+# namespace == arm_prefix 여야 한다 (컨트롤러가 franka 파라미터 서비스를 상대
+# 이름으로 찾는다).
+# ==========================================================================
+
+/left/franka_robot_state_broadcaster:
+  ros__parameters:
+    arm_prefix: "left"
+    robot_type: "fr3"
+
+/right/franka_robot_state_broadcaster:
+  ros__parameters:
+    arm_prefix: "right"
+    robot_type: "fr3"
+
+# --------------------------------------------------------------------------
+# 양팔에서 새로 생기는 위험: **자세항이 팔꿈치를 움직인다**
+# --------------------------------------------------------------------------
+# 카테시안 모드에서는 여유자유도가 얼어 있어서 팔꿈치가 제자리에 있었다. 여기서는
+# 자세항이 팔꿈치를 적극적으로 옮긴다 — 팁에는 안 보이지만 **링크는 움직인다**.
+# 이 코드에는 자기충돌 회피가 없고 (HANDOFF §9), 다른 팔의 존재를 전혀 모른다.
+#
+# elbow_up 항 자체는 대체로 도움이 된다: 팔꿈치를 위로 세우면 두 팔이 만나는
+# 작업공간 가운데에서 멀어진다. 그래도 처음 양팔로 돌릴 때는 트로카에서 기구를 빼고
+# `~/posture` 의 [5] |dq_null| 을 보면서 팔꿈치가 어디로 가는지 눈으로 확인할 것.
+#
+# **팔꿈치 방향은 elbow_up_axis 로 고치는 게 아니다 — IK 분지(branch)로 고친다.**
+# 2026-08-15 측정: 오른팔이 나쁜 분지에 있을 때 elbow_up_axis 를 [0,0,1] 에서
+# [0,−1,0] 까지 (바깥으로 90°) 돌려봐도 팔꿈치 방향이 −0.552 에서 꿈쩍도 안 했다.
+# 그 자세에서는 널스페이스가 팔꿈치를 옮길 권한 자체가 없기 때문이다. 자세항은
+# self-motion 다양체 위를 미끄러질 뿐이고, 그 다양체는 1차원이라 분지를 건널 수 없다.
+#
+# 두 베이스는 yaw 가 **같다** (둘 다 +90°) — 즉 두 팔은 거울상이 아니라 평행이다.
+# 그런데 트로카는 각자 base frame 에서 y 부호가 반대다. 그래서 오른팔을 왼팔처럼
+# 세워두면 잘못된 분지에 들어간다: J6 이 하한(0.4398) 근처로 가고 — J6 은 범위가
+# 0 을 지나지 않는 유일한 관절이라 그냥 통과할 수도 없다 — J7 이 한계에 붙고,
+# 팔꿈치가 반대 팔 쪽으로 눕는다.
+#
+# 좋은 오른팔 자세 = **왼팔 자세에서 J1, J7 의 부호만 뒤집은 것** (J2~J6 은 동일).
+# 그 분지에서는 elbow_up_axis 를 [0,0,1] 로 두어도 팔꿈치가 알아서 바깥(월드 +x)
+# 으로 간다. 자세한 것은 README §14 / HANDOFF §16.
+#
+# 참고 (base ↔ 월드): base +x → 월드 +y, base +y → 월드 −x, base +z → 월드 +z.
+
+/left/laparo_joint_velocity_controller:
+  ros__parameters:
+    arm_prefix: "left"
+    base_frame: "left_fr3_link0"
+    trocar_frame: "left_trocar"
+    tip_frame: "left_tool_tip"
+    # 왼팔 = 그리퍼. 플랜지→팁 517 mm.
+    ne_t_ee_z: -0.317
+
+/right/laparo_joint_velocity_controller:
+  ros__parameters:
+    arm_prefix: "right"
+    base_frame: "right_fr3_link0"
+    trocar_frame: "right_trocar"
+    tip_frame: "right_tool_tip"
+    # 오른팔 = 커터. 플랜지→팁 517 mm — 2026-09-03 기구 교체로 왼팔과 같아졌다.
+    # 같아진 것은 지금 붙어 있는 기구들의 우연이지 규약이 아니다. 한쪽만 갈아
+    # 끼우면 다시 갈라지므로 블록은 팔마다 따로 둔다.
+    ne_t_ee_z: -0.317
+
+    # --- 오른팔만 다른 자세 튜닝 (2026-08-15 실기) --------------------------
+    # 두 팔은 거울상이 아니라 평행이라 (§16) 같은 작업이 두 팔에 다른 관절 배치를
+    # 요구한다. 그래서 자세 튜닝도 팔마다 다르다. 왼팔은 위쪽 /**: 블록의
+    # 검증된 값을 그대로 쓴다 — 여기서만 덮어쓴다.
+    #
+    # 배리어 문턱: 오른팔은 넓은 쪽(0.9)이 낫다. 왼팔은 0.9 에서 자세가 흘러
+    # governor 에 물렸지만 오른팔은 그러지 않았다.
+    posture_limit_activation: 0.9
+    # 팔꿈치 들기: 실측상 **0.2 만 넘으면 즉시 포화한다.** 그래서 "조금"이면 충분하다.
+    #   gain 0.0 -> elbow_up +0.338, 최소여유 0.786
+    #   gain 0.3 -> elbow_up +0.704, 최소여유 0.724   <- 채택
+    #   gain 1.0 -> elbow_up +0.698, 최소여유 0.734
+    # 0.3 이 최대 높이를 거의 다 얻으면서 여유를 0.06 rad 만 내준다.
+    #
+    # 주의: 팔꿈치를 들면 월드 x 가 +0.788 -> +0.261 로 줄지만 여전히 **오른쪽**이다.
+    # 왼쪽으로 보내려면 elbow_up_axis 를 base +y 쪽으로 기울여야 한다
+    # (base +y = 월드 -x). 예: [0.0, 0.5, 0.866].
+    elbow_up_gain: 0.3

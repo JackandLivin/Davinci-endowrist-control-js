@@ -1,0 +1,216 @@
+# Controller manager configuration for the laparoscopic twist controller.
+# Passed to franka.launch.py via its `controllers_yaml` argument, so it must also
+# declare the two broadcasters that launch file spawns by name.
+
+/**:
+  controller_manager:
+    ros__parameters:
+      update_rate: 1000
+      thread_priority: 98
+
+      joint_state_broadcaster:
+        type: joint_state_broadcaster/JointStateBroadcaster
+
+      franka_robot_state_broadcaster:
+        type: franka_robot_state_broadcaster/FrankaRobotStateBroadcaster
+        state_interfaces:
+          robot_state
+
+      laparo_twist_controller:
+        type: laparo_twist_controller/LaparoTwistController
+
+/**:
+  franka_robot_state_broadcaster:
+    ros__parameters:
+      convenience_publish_rate: 100
+
+/**:
+  laparo_twist_controller:
+    ros__parameters:
+      # Must match the arm_prefix given to franka.launch.py.
+      #
+      # Everything under this `/**:` block is SHARED by both arms — it is the
+      # tuned control law, and it must stay in one place so the two arms cannot
+      # drift apart. The handful of genuinely per-arm values are overridden in
+      # the `/left/...` and `/right/...` blocks at the bottom of this file; a
+      # namespace-specific key beats the wildcard, and anything it does not
+      # mention is inherited from here.
+      #
+      # The values left here are the SINGLE-ARM defaults, i.e. the left arm with
+      # the gripper, so laparo_twist.launch.py (no namespace) keeps working
+      # exactly as before.
+      arm_prefix: ""
+
+      # --- trocar frame -------------------------------------------------
+      # Distance from the tip along the tip's own +z. The tip's +z points back
+      # at the flange, so the trocar lands between the tip and the flange —
+      # i.e. this is how deep the instrument is inserted at startup.
+      trocar_depth: 0.10
+
+      # --- tool tip definition -----------------------------------------
+      # NE_T_EE pushed to the robot at configure time. Desk holds F_T_NE with
+      # z = 0.2 m; this adds the remaining 317 mm out to the real tip.
+      # Negative because the NE frame is flipped by roll 180 deg.
+      # After this, the robot's EE frame is exactly the URDF `tool_tip` frame.
+      set_tcp_frame: true
+      ne_t_ee_z: -0.317
+
+      # Relax the factory collision thresholds to the franka_ros2 example values.
+      # Set to false to keep whatever thresholds are already active on the robot.
+      set_default_collision_behavior: true
+
+      # --- twist interpretation ----------------------------------------
+      # trocar : twist는 트로카 원점 기준 spatial twist. linear은 "지금 트로카
+      #          자리에 있는 기구 위의 점"의 속도이므로, 순수 angular 명령은
+      #          그 점을 정지시킨 채 기구를 피벗시킨다 (RCM 만족).
+      # tip    : linear이 tip 원점의 속도. 순수 angular이 tip을 제자리에 두고
+      #          돌려서 샤프트가 트로카를 벗어난다.
+      twist_reference_point: "trocar"
+
+      # --- safety -------------------------------------------------------
+      # No message for this long -> the command decays to zero and the arm stops.
+      command_timeout: 0.3
+      max_linear_velocity: 0.05      # m/s at the tip
+      # 피벗/RCM 항에 거는 상한. 최종 게이트는 아래 max_total_angular_velocity 다.
+      # 이 값은 얕은 깊이에서 w_ff = |v|/L 이 폭발할 때 선속도를 자동으로 깎는
+      # 역할도 한다 (깊이 1 cm 에서 측면속도 = 2.0 × 0.01 = 20 mm/s).
+      max_angular_velocity: 2.0      # rad/s
+      max_linear_acceleration: 0.25  # m/s^2
+      max_angular_acceleration: 1.0  # rad/s^2
+
+      # 명령 twist에 거는 1차 저역통과 시정수 [s]. franka의
+      # cartesian_motion_generator_joint_acceleration_discontinuity 리플렉스를
+      # 막는 핵심 파라미터다. 가속도 상한만 쓰면 1 ms 만에 가속도가 계단으로
+      # 올라가 저크가 무한대가 되고, 그게 명령 크기와 무관하게 똑같이 커서
+      # 0.005 rad/s 같은 작은 명령도 그대로 abort시킨다 (측정치: joint 4에서
+      # FR3 한계 5000 rad/s^3의 108%). 필터를 먼저 태우면 초기 가속도가
+      # 명령 크기에 비례해 작은 명령은 부드럽게 간다. 0이면 필터 해제.
+      command_smoothing_time: 0.1
+
+      # --- visualisation ------------------------------------------------
+      publish_tf: true
+      publish_rate: 200.0
+      base_frame: "fr3_link0"
+      trocar_frame: "trocar"
+      tip_frame: "tool_tip"
+
+      # --- teleop (input_mode: pose) -------------------------------------
+      # twist : trocar 좌표계 Twist를 받는다 (기본).
+      # pose  : 목표 tip 위치 + 롤을 받아 RCM 4 DoF 서보를 1 kHz 루프에서 돈다.
+      input_mode: "pose"
+      position_gain: 6.0    # 1/s  tip 위치 오차 -> 선속도
+      rcm_gain: 8.0         # 1/s  잔여 RCM 오차 -> 각속도
+      # 롤 기준은 컨트롤러가 파라렐 트랜스포트로 소유한다 (README §8).
+      # 피벗은 롤을 유발하지 않고, 펜 비틀림 증분만 ~/roll_command로 들어온다.
+      roll_gain: 6.0
+      # 롤은 자체 상한으로 따로 자른다. 팁이 샤프트 축 위에 있어 롤은 팁을
+      # 전혀 움직이지 않는 반면 RCM 항은 작은 각으로 팁을 나르므로, 한 상한을
+      # 공유하면 15도 비틀림(1.57 rad/s 요구)이 상한에 걸리는 순간 균일
+      # 스케일링이 위치·RCM 항까지 같이 끌어내린다.
+      # franka 의 kMaxRotationalVelocity 가 2.5 rad/s 이고, 롤은 공유 상한을 지난
+      # 뒤에 더해진다. 예전 값 3.0 은 그 자체로 이미 120 %, 피벗과 겹치면 최대
+      # 300 % 였다 — "롤을 빨리 주면 끊긴다" 가 이것이다. 관절 쪽은 전혀
+      # 문제가 아니었다: 4000 개 자세에서 관절속도 한계는 롤 5.26 rad/s,
+      # 저크 한계는 롤 가속 5.00 rad/s^2 까지 허용한다.
+      max_roll_velocity: 1.8   # rad/s (103 deg/s)
+      # 3.5 는 최악 자세 기준 관절 저크 한계(5.00)의 70 %, 카테시안 회전저크
+      # 한계 8500 의 41 %. 측정상 끊김의 원인이 아니어서 그대로 둔다 — 낮추면
+      # 반응만 둔해진다. 여기를 만지기 전에 max_total_angular_velocity 를 볼 것.
+      max_roll_acceleration: 3.5   # rad/s^2
+      # 최종 가드의 *수직* 성분 상한 (피벗 + shaft-swing 커플링, joint4 저크 65%).
+      # 샤프트 방향(롤) 성분은 max_roll_acceleration 을 따로 쓴다.
+      max_total_angular_acceleration: 1.5
+      # 목표는 200 Hz로만 갱신되는데 미분 분모는 1 ms라 5배 스파이크가 뜬다.
+      # 포화 구간에서는 어차피 효과가 없어 기본 0. 켜려면 스파이크부터 해결할 것.
+      feedforward_gain: 0.0
+      # 제동거리에 더할 여유 지연 [s]. franka 모션 제너레이터 자체의 추종
+      # 지연을 덮는다. 키우면 오버슈트가 줄고 감속이 조금 일찍 시작된다.
+      brake_lag_margin: 0.10
+      min_depth: 0.01       # m    최소 삽입 깊이 (완전히 빠지지는 않게)
+      max_depth: 0.30       # m    상한
+
+      # --- franka 자체 한계에 대한 최종 게이트 -----------------------------
+      # 합성 각속도 크기의 상한. franka 의 kMaxRotationalVelocity 는 2.5 rad/s 이고
+      # 넘으면 펌웨어가 모션을 abort 한다. 이걸 잘라줄 libfranka 의 rate limiter 는
+      # franka_hardware 에서 기본 꺼져 있다 (robot.hpp
+      # cartesian_velocity_command_rate_limit_active_{false}) — 즉 이 파라미터가
+      # 펌웨어 앞에 서 있는 유일한 방어선이다. 2.0 은 80 %, 가속 가드가 한계를
+      # 잠깐 넘겨도 삼킬 수 있는 여유다.
+      #
+      # 예산이 모자라면 *롤이* 양보한다. 수직 성분(w_ff + w_rcm)은 팁이 움직이는
+      # 동안 샤프트를 트로카에 붙들어 두는 데 물리적으로 필요한 각속도라서, 그걸
+      # 깎으면 샤프트가 포트를 벗어난다. 롤은 명령 DoF 라 늦춰도 안전하다.
+      max_total_angular_velocity: 2.0   # rad/s
+
+      # --- 종료 시 복귀 (~/return_home) ------------------------------------
+      # 활성화 순간의 팁 자세로 RCM 을 지키면서 천천히 되돌아간다.
+      # 관절 형상까지 똑같이 되돌리지는 못한다 — Cartesian velocity 모드에는
+      # 여유자유도를 지정할 수단이 없다 (HANDOFF §6b). 팁 자세는 정확히
+      # 복원되고, 도착 시 관절 차이를 로그로 알려준다.
+      homing_speed: 0.02             # m/s  텔레옵(0.05)보다 느리게
+      homing_gain: 2.0               # 1/s
+      homing_timeout: 30.0           # s   못 가면 포기하고 정지
+      homing_position_tolerance: 0.002   # m
+      homing_roll_tolerance: 0.035       # rad (2 deg)
+
+      # --- 관절 한계 governor ---------------------------------------------
+      # 명령이 관절을 한계로 밀면 그 명령 자체를 서서히 0으로 줄인다.
+      # q̇ = J⁺ξ 로 예측해서, 관절이 *향하는 쪽* 여유만 본다. 그래서 한계에서
+      # 멀어지는 방향은 전혀 제한되지 않는다 (구석에서 항상 빠져나올 수 있다).
+      # robot_type 은 franka_hardware 의 robot_model/robot_state 인터페이스
+      # 이름을 만드는 데 쓰인다 (<prefix><robot_type>/robot_model).
+      robot_type: "fr3"
+      joint_limit_governor: true
+      governor_activation: 0.35      # rad. 이 거리부터 명령이 잦아든다
+
+# ==========================================================================
+# Per-arm overrides. Only what genuinely differs between the two instruments.
+# ==========================================================================
+#
+# These match on the controller's FULLY QUALIFIED node name, so they apply only
+# when the arm is launched into that namespace (laparo_dual.launch.py does this;
+# laparo_twist.launch.py does not, and so falls through to the `/**:` defaults
+# above).
+#
+# INVARIANT: namespace == arm_prefix. The controller reaches the robot's
+# parameter services through the RELATIVE name `service_server/set_tcp_frame`,
+# which resolves inside its own namespace, while franka_hardware puts that
+# server in a namespace named after the arm prefix. Break the invariant and
+# on_configure times out waiting for a service that is sitting one namespace
+# over. laparo_dual.launch.py passes one value to both, so it cannot break.
+
+# franka_robot_state_broadcaster also builds its state-interface name from the
+# arm prefix ("<prefix><robot_type>/robot_state"), and its own default for that
+# parameter is empty. Left unset on a prefixed arm it looks for "fr3/robot_state",
+# fails to claim it, and the spawner reports a controller that will not activate.
+/left/franka_robot_state_broadcaster:
+  ros__parameters:
+    arm_prefix: "left"
+    robot_type: "fr3"
+
+/right/franka_robot_state_broadcaster:
+  ros__parameters:
+    arm_prefix: "right"
+    robot_type: "fr3"
+
+/left/laparo_twist_controller:
+  ros__parameters:
+    arm_prefix: "left"
+    base_frame: "left_fr3_link0"
+    trocar_frame: "left_trocar"
+    tip_frame: "left_tool_tip"
+    # 왼팔 = 그리퍼. 플랜지→팁 517 mm, Desk F_T_NE z=0.2 를 뺀 나머지.
+    ne_t_ee_z: -0.317
+
+/right/laparo_twist_controller:
+  ros__parameters:
+    arm_prefix: "right"
+    base_frame: "right_fr3_link0"
+    trocar_frame: "right_trocar"
+    tip_frame: "right_tool_tip"
+    # 오른팔 = 커터. 플랜지→팁 517 mm — 2026-09-03 기구 교체로 왼팔과 같아졌다
+    # (franka_cutter_setup.md §3.1 의 494 mm 는 옛 커터 값이다).
+    # 같아진 것은 지금 붙어 있는 기구들의 우연이지 규약이 아니다. 한쪽만 갈아
+    # 끼우면 다시 갈라지고, 그때 한쪽 값을 양팔에 쓰면 TCP 가 그 차이만큼
+    # 어긋나 트로카 포착도 RCM 도 전부 틀어진다. 그래서 블록을 합치지 않는다.
+    ne_t_ee_z: -0.317

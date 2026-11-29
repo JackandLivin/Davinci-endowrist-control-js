@@ -184,6 +184,17 @@ class Split:
     retreat_max: float = 0.015       # 시작 깊이에서 뒤로 뺄 수 있는 양 [m] (2026-11-09: 1.5 cm)
     depth_max: float = 0.20          # 상한 [m]
     # 안전 정지 (넘으면 추종을 끊고 그 자리에 선다)
+    pen_v_max: float = 0.0           # 펜 추종: 제어점 목표 속도 상한 [m/s]. 0 = 끔. 넘는 몫은 버린다 (원점을 그만큼 옮긴다)
+                                     #   -> 손을 빨리 움직여도 집게 끝은 이 속도까지만 가고, 손이 서면 바로 선다 (뒤늦게 따라가지 않는다).
+                                     #   FR3 제어기 상한 (max_linear_velocity 0.05) 보다 작게 둘 것. 2026-11-29: 배율 1.0 용
+    # 물체를 물 때 (펜 추종, 뒤 버튼을 놓아 닫는 동안): Jaw 모터 부하가 오르면 더 닫지 않는다. 0 = 끔.
+    #   부하 >= grip_hold_load: 닫기 멈춤.  >= grip_hold_load + grip_hold_band: 천천히 푼다 (grip_ease_rate).
+    #   한 번 닿은 뒤로는 뒤 버튼을 다시 누를 때까지 grip_slow_rate 로만 닫는다 (물었다 풀었다 떨지 않게).
+    #   지속 부하 차단 (LOAD_SUSTAIN, 2 초) 보다 낮게 둘 것. 2026-11-29: 오른팔이 물체를 물다 순간 부하 차단으로 꺼져서 넣음
+    grip_hold_load: float = 0.0      # [서보 부하 단위 0~1000]
+    grip_hold_band: float = 25.0
+    grip_ease_rate: float = 20.0     # [도/s]
+    grip_slow_rate: float = 10.0     # [도/s]
     stop_pen_jump: float = 0.015     # 한 틱(5 ms) 펜 이동 [m] - 떨어뜨림 / 튐
     stop_pen_speed: float = 1.0      # 펜 속도 [m/s] (20 ms 거른 값)
     stop_pen_stale: float = 0.1      # 펜 데이터 나이 [s] (touch_bridge 끊김)
@@ -191,6 +202,11 @@ class Split:
     stop_over_pivot: float = 10.0    # 피벗 한계를 이만큼 넘는 요청 [도]
     stop_over_depth: float = 0.03    # 깊이 한계를 이만큼 넘는 요청 [m]
     stop_governor: float = 0.5       # FR3 governor 가 이 아래 (관절 한계에 강하게 걸림)
+    stop_margin: float = 0.0         # FR3 관절 여유가 이 아래로 '줄어들면' 정지 [rad]. 0 = 끔.
+                                     #   FR3 제어기는 여유 0.35 rad 아래에서 배리어 / governor 가 깨어난다. 2026-11-29 18:36 왼팔:
+                                     #   0.35 를 지난 직후 팁이 명령과 무관하게 25 cm/s 까지 가속해 박았다 (joint_reflex).
+                                     #   그 구역에 들어가기 전에 세운다. 묶은 순간보다 0.03 rad 넘게 나빠졌을 때만 건다
+                                     #   (여유가 적은 자리에서 다시 묶어 빠져나올 수 있게).
     # 외부 목표 (source "ext"): 바깥 프로그램이 준 집게 끝 목표를 따라갈 때
     ext_v_max: float = 0.030         # 집게 끝 목표가 움직이는 속도 상한 [m/s] (제어기 상한 0.05 에서 레버 보상 몫을 남긴다)
     ext_w_max: float = 30.0          # 집게 자세 목표가 도는 속도 상한 [도/s] (레버 30 mm x 30도/s = 16 mm/s 가 FR3 몫)
@@ -211,6 +227,7 @@ class Fr3State:
     age: float = 0.0                 # tip_pose 나이 [s]
     j7: float | None = None          # J7 [rad] (joint_states). 모르면 None -> 롤 안 넘김
     governor: float | None = None    # posture[4]. 1.0 = 안 깎임
+    margin: float | None = None      # posture[3]. 한계에 가장 가까운 관절의 남은 각 [rad]
     w: np.ndarray | None = None      # 팁 각속도 (세계) [rad/s]. tip_pose 차분. 피벗 보상 예측용
     trocar: np.ndarray | None = None # 구멍 위치 (제어기 trocar_pose). 없으면 시작 팁 + trocar_depth
 
@@ -458,6 +475,11 @@ class Coordinator:
         self.j7_ref: float | None = None         # 처음 받은 J7 (케이블 상한 기준)
         self.t_prev: float | None = None
         self.v_cmd = 0.0                         # FR3 팁 명령 속도 (거른 값) [m/s]
+        self.p_cp_last: np.ndarray | None = None # 펜 추종 중 직전 틱의 제어점 목표 (pen_v_max 용)
+        self.slip = 0.0                          # pen_v_max 가 버린 펜 이동의 누적 [m]
+        self.margin_ref: float | None = None     # 추종을 시작한 순간의 FR3 관절 여유 [rad]
+        self.jaw_load = 0.0                      # Jaw 모터 두 개 부하 중 큰 값 (창이 매 틱 넣는다). grip_hold_load 용
+        self.grip_contact = False                # 닫다가 물체에 닿았다 (뒤 버튼을 누르면 풀린다)
         self.pen_prev: np.ndarray | None = None
         self.v_pen = 0.0                         # 펜 속도 (거른 값) [m/s]
         # 구멍
@@ -632,6 +654,18 @@ class Coordinator:
             else:
                 target = g_hi if back else GRIP_CLOSED
                 step = GRIP_RATE * dt
+                if back:
+                    self.grip_contact = False
+                elif s.grip_hold_load > 0.0:
+                    if self.jaw_load >= s.grip_hold_load:
+                        self.grip_contact = True
+                    if self.grip_contact:
+                        if self.jaw_load >= s.grip_hold_load + s.grip_hold_band:
+                            target, step = g_hi, s.grip_ease_rate * dt       # 너무 세게 물었다: 천천히 푼다
+                        elif self.jaw_load >= s.grip_hold_load:
+                            target = max(target, self.grip)                  # 물었다: 더 닫지 않는다
+                        else:
+                            step = s.grip_slow_rate * dt                     # 닿은 뒤로는 천천히만 닫는다
             self.grip += max(-step, min(step, target - self.grip))
             self.grip = max(GRIP_MIN, min(g_hi, self.grip))
         else:
@@ -698,6 +732,14 @@ class Coordinator:
                 ax = self.pen0[:, 2]
                 d = d - 2.0 * float(d @ ax) * ax
             self.p_cp = self.anchor_cp + self.scale * (self.a_map @ d)
+            if s.pen_v_max > 0.0 and self.p_cp_last is not None and dt > 0.0:
+                step_cp = self.p_cp - self.p_cp_last
+                n_cp, lim = float(np.linalg.norm(step_cp)), s.pen_v_max * dt
+                if n_cp > lim:                   # 속도 상한: 넘는 몫은 버린다 (원점을 옮겨서 나중에 따라가지 않게)
+                    cut = step_cp * (1.0 - lim / n_cp)
+                    self.anchor_cp = self.anchor_cp - cut
+                    self.p_cp = self.p_cp - cut
+                    self.slip += float(np.linalg.norm(cut))
             # 제어점 목표에서 (FR3 팁 -> 제어점) 을 뺀다. 오프셋은 지연 전 자세로: FR3 가 이 명령을
             # 자기 지연만큼 늦게 따라가고, 손목도 같은 만큼 늦게 그 자세에 가므로 끝점이 맞는다.
             off = self.geom.offset(self.W_des, R_tip, s.rot_center)
@@ -709,6 +751,7 @@ class Coordinator:
                     self.p_cp = self.p_cp + shift
                 else:
                     off = self.off_frozen        # 손목이 크게 도는 동안 FR3 는 손 위치만 따라간다
+            self.p_cp_last = self.p_cp.copy()
             p_want = self.p_cp - off
             self.p_cmd, ang_req, depth_req, ws_limited, gross = self._guard(p_want)
             self.p_hold = None                   # 추종이 끝나면 그때 실제 자리를 새로 잡는다 (옛 자리로 돌아가지 않게)
@@ -769,6 +812,9 @@ class Coordinator:
                 why = gross
             elif fr3.governor is not None and fr3.governor < s.stop_governor:
                 why = f"FR3 관절 한계 governor {fr3.governor:.2f}"
+            elif (not use_ext and s.stop_margin > 0.0 and fr3.margin is not None and fr3.margin < s.stop_margin
+                  and (self.margin_ref is None or fr3.margin < self.margin_ref - 0.03)):
+                why = f"FR3 관절 여유 {fr3.margin:.2f} rad (하한 {s.stop_margin:g}) - 온 방향으로 되돌아갈 것"
             if why:
                 self.trip = why
                 self.enabled = False
@@ -924,6 +970,8 @@ class Coordinator:
         base = (self.p_cmd if self.p_cmd is not None else fr3.p).copy()
         self.off_frozen = self.geom.offset(W_now, fr3.R, self.split.rot_center)
         self.anchor_cp = base + self.off_frozen
+        self.margin_ref = fr3.margin             # 묶은 순간의 FR3 관절 여유 (stop_margin 용)
+        self.p_cp_last = None                    # 속도 상한 (pen_v_max) 의 직전 제어점: 묶을 때마다 새로
         if self.split.follow_ref == "dock" and self.W_ref is not None and self.R_dock is not None:
             # 방향 기준 = 거치대: 펜이 거치대 자세에서 (공간에서) 돈 만큼 팁도 기준 자세에서 돈다
             self.W0, self.pen0, self.ref_world = self.W_ref, self.R_dock.copy(), True

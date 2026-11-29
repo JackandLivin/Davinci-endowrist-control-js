@@ -366,6 +366,7 @@ class EndowristTeleop(tt.TouchTeleop):
         fr3 = Fr3State(p=self.tip_position.copy(), R=self.tip_rotation.copy(), age=now - self.tip_t,
                        j7=self.j7 if now - self.j7_t < J7_STALE_S else None,
                        governor=self.governor if now - self.posture_t < POSTURE_STALE_S else None,
+                       margin=self.margin if now - self.posture_t < POSTURE_STALE_S else None,
                        w=self.tip_w.copy(), trocar=self.trocar)
         front, back = bool(buttons & self.clutch_mask), bool(buttons & BTN_BACK)
         pen_age = self._pen_age()
@@ -398,7 +399,10 @@ class EndowristTeleop(tt.TouchTeleop):
         self.clutch = cmd.clutch
         with self.lock:
             self.cmd, self.cmd_session = cmd, session
-        self._publish(-self.tip_rotation[:, 2], cmd.roll_hold)
+        hold = cmd.roll_hold
+        if self.opt.fr3_clutch == "follow":      # 새 FR3 제어기: 이 깃발이 올라가 있을 때만 자세 (널스페이스) 운동을 한다
+            hold = hold and (cmd.clutch or bool(cmd.info.get("restoring")))
+        self._publish(-self.tip_rotation[:, 2], hold)
         jaw_p, jaw_W = self._ext_state(cmd, fr3, wrist_q, meas, enabled)
         if self.log is not None:
             self._log(now, cmd, fr3, position, rotation, front, back, wrist_q, meas, speed, pen_age, ext, jaw_p, jaw_W)
@@ -603,6 +607,7 @@ class TeleopApp(PenApp):
 
     def _pen_tick(self) -> None:
         self.node.servo_live = bool(self.bus) and all(self.torque)   # 상태 블록: 손목이 실제로 도나 (시뮬 / 토크 꺼짐 아님)
+        self.node.coord.jaw_load = float(max(self.load[2], self.load[3])) if self.bus else 0.0   # 물체를 물 때 닫기 멈춤용
         self._poll_command()
         if not self.armed:                       # 꺼져 있어도 서보 실측은 넘긴다 (상태 블록의 집게 끝 실측)
             self.node.put_wrist_state(self.req, self._measured(), self.max_step_s)
@@ -769,6 +774,19 @@ def main() -> None:
     w.add_argument("--depth-min", type=float, default=None,
                    help="구멍 -> 집게 끝 하한 [m]. 안 주면 시작 깊이 - --retreat")
     w.add_argument("--depth-max", type=float, default=d.depth_max, help="구멍 -> 집게 끝 상한 [m]")
+    w.add_argument("--pen-v-max", type=float, default=d.pen_v_max,
+                   help="펜 추종: 집게 끝 목표 속도 상한 [m/s], 넘는 몫은 버린다 (0 = 끔). FR3 제어기 상한 0.05 보다 작게")
+    w.add_argument("--grip-hold-load", type=float, default=d.grip_hold_load,
+                   help="닫는 동안 Jaw 모터 부하가 이걸 넘으면 더 닫지 않는다 (물체를 문 것). 0 = 끔. --load-sustain 보다 낮게")
+    w.add_argument("--fr3-clutch", choices=("always", "follow"), default="always",
+                   help="roll_command 의 clutch 깃발. always = 켜져 있는 동안 늘 (예전), follow = 추종 / 복구 중에만. "
+                        "새 FR3 제어기 (posture_requires_clutch) 는 이 깃발이 올라가 있을 때만 자세를 바꾼다")
+    w.add_argument("--grip-min", type=float, default=None,
+                   help="Grip 하한 [도] (음수 = 0 에서 더 닫는 양). 안 주면 new_axis_slider.GRIP_MIN (-10). 이 실행에서만")
+    w.add_argument("--grip-closed", type=float, default=None,
+                   help="뒤 버튼을 놓으면 돌아가는 Grip [도]. 안 주면 fr3_endowrist.GRIP_CLOSED. --grip-min 보다 작을 수 없다")
+    w.add_argument("--stop-margin", type=float, default=d.stop_margin,
+                   help="FR3 관절 여유가 이 아래로 줄어들면 정지 [rad] (0 = 끔). FR3 제어기의 배리어 구역 0.35 보다 크게")
     w.add_argument("--stop-pen-jump", type=float, default=d.stop_pen_jump, help="한 틱 펜 이동이 넘으면 정지 [m]")
     w.add_argument("--stop-pen-speed", type=float, default=d.stop_pen_speed, help="펜 속도가 넘으면 정지 [m/s]")
     w.add_argument("--stop-fr3-err", type=float, default=d.stop_fr3_err, help="FR3 명령-실측 차가 넘으면 정지 [m]")
@@ -814,7 +832,17 @@ def main() -> None:
                  f"`--arm {opt.arm}` 를 띄어 쓰거나 ENDOWRIST_ARM={opt.arm} 으로 주세요")
     if opt.shm is None:
         opt.shm = SHM_DEFAULT[ARM]
+    if opt.grip_min is not None or opt.grip_closed is not None:      # 이 팔 / 이 실행에서만 집게를 더 꽉 닫게
+        import coordinator as _co
+        g_min = base.GRIP_MIN if opt.grip_min is None else opt.grip_min
+        g_closed = fe.GRIP_CLOSED if opt.grip_closed is None else opt.grip_closed
+        if not (-30.0 <= g_min <= 0.0) or not (g_min <= g_closed <= 30.0):
+            ap.error("-30 <= --grip-min <= 0, --grip-min <= --grip-closed <= 30 이어야 합니다")
+        base.GRIP_MIN = fe.GRIP_MIN = _co.GRIP_MIN = g_min           # 이름을 가져간 모듈마다 바꾼다
+        fe.GRIP_CLOSED = _co.GRIP_CLOSED = g_closed
     servo_ok, arm_note = base.load_arm(ARM)      # 팔별 보드 경로 / calib (RANGE 등을 제자리에서 바꾼다)
+    base.RANGE["Grip"] = (base.GRIP_MIN, base.GRIP_MAX)
+    print(f"[{ARM}] Grip 하한 {base.GRIP_MIN:g} 도, 닫힘 위치 {fe.GRIP_CLOSED:g} 도")
     if not (0 < opt.load_sustain <= opt.load_abort <= opt.torque_limit <= 1000):
         ap.error("0 < --load-sustain <= --load-abort <= --torque-limit <= 1000 이어야 합니다")
     base.TORQUE_LIMIT, base.LOAD_ABORT, base.LOAD_SUSTAIN = opt.torque_limit, opt.load_abort, opt.load_sustain
@@ -833,6 +861,7 @@ def main() -> None:
                   rate_margin=opt.rate_margin, pivot_lead=opt.pivot_lead, follow=opt.follow,
                   trocar_depth=opt.trocar_depth, pivot_max=opt.pivot_max, depth_min=opt.depth_min, cannula=opt.cannula, retreat_max=opt.retreat,
                   depth_max=opt.depth_max, stop_pen_jump=opt.stop_pen_jump, stop_pen_speed=opt.stop_pen_speed,
+                  pen_v_max=opt.pen_v_max, grip_hold_load=opt.grip_hold_load, stop_margin=opt.stop_margin,
                   stop_fr3_err=opt.stop_fr3_err, map_roll=opt.map_roll,
                   align_start=opt.align_start, align_time=opt.align_time,
                   dock_open="" if opt.dock_open == "none" else opt.dock_open, follow_ref=opt.follow_ref,

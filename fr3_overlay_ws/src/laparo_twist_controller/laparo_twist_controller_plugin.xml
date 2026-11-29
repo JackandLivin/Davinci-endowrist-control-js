@@ -1,0 +1,25 @@
+<library path="laparo_twist_controller">
+  <class name="laparo_twist_controller/LaparoTwistController"
+         type="laparo_twist_controller::LaparoTwistController"
+         base_class_type="controller_interface::ControllerInterface">
+    <description>
+      Drives the laparoscopic tool tip to follow a geometry_msgs/Twist expressed
+      in a trocar frame that is captured once, at activation, and then held fixed
+      in the robot base frame. Writes a Cartesian velocity, so the robot firmware
+      solves the IK and the redundant degree of freedom is not commandable.
+    </description>
+  </class>
+  <class name="laparo_twist_controller/LaparoJointVelocityController"
+         type="laparo_twist_controller::LaparoJointVelocityController"
+         base_class_type="controller_interface::ControllerInterface">
+    <description>
+      The same trocar-referenced control law, resolved to the seven joint
+      velocities instead of a Cartesian velocity. Solving the IK here makes the
+      redundant degree of freedom available, so the arm is steered toward high
+      manipulability, an elbow that points up, and joints that stay away from
+      their stops -- none of which is reachable through the Cartesian velocity
+      interface. Requires the robot_model and robot_state interfaces, so it does
+      not run against mock hardware.
+    </description>
+  </class>
+</library>
