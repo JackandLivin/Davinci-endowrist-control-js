@@ -68,6 +68,14 @@
       # --- safety -------------------------------------------------------
       command_timeout: 0.3
       max_linear_velocity: 0.05      # m/s at the tip
+      # --- 실측 팁 속도 감시 (2026-11-30) ------------------------------------
+      # 위 상한은 IK 를 풀기 전의 명령에만 걸린다. 특이점 근처에서는 풀이가 명령의 일부를 버려서 팁이 명령보다
+      # 빨라진다 (2026-11-29 18:36: 명령 50 mm/s 이하, 실측 300 mm/s). 실측 관절 속도로 구한 팁 속도가 이 값을
+      # 넘으면 끝 움직임, 자세 조정, 복귀를 모두 끊고 세운 뒤 제어기를 다시 켤 때까지 풀지 않는다.
+      # max_linear_velocity 보다 크고 0.10 이하여야 한다. 끌 수 없다 (범위를 벗어나면 제어기가 켜지지 않는다).
+      max_measured_tip_speed: 0.06   # m/s
+      tip_speed_filter_time: 0.005   # s
+      tip_speed_hold_time: 0.010     # s. 이만큼 계속 넘으면 정지
       max_angular_velocity: 2.0      # rad/s
       max_linear_acceleration: 0.25  # m/s^2
       max_angular_acceleration: 1.0  # rad/s^2

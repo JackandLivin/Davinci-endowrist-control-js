@@ -192,7 +192,7 @@ class FakeFr3(Node):
         m.pose.position.x, m.pose.position.y, m.pose.position.z = p
         (m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w) = quat(R)
         self.pub_tip.publish(m)
-        self.pub_posture.publish(Float64MultiArray(data=[0.0, 0.0, 0.0, 1.0, 1.0]))   # [.., margin, governor]
+        self.pub_posture.publish(Float64MultiArray(data=[0.0, 0.0, 0.0, 1.0, 1.0] + [0.0] * 11))   # [.., margin, governor, .., [15] 속도 감시 0 = 정상]
         js = JointState()
         js.header.stamp = now
         js.name = [f"{self.arm}_fr3_joint{i}" for i in range(1, 8)]

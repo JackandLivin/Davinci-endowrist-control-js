@@ -88,6 +88,7 @@
 // controller on purpose: the teleop publishes one set of messages and both
 // controllers must read them the same way.
 #include <laparo_twist_controller/laparo_twist_controller.hpp>
+#include <laparo_twist_controller/tip_speed_guard.hpp>
 
 namespace laparo_twist_controller {
 
@@ -164,6 +165,15 @@ class LaparoJointVelocityController : public controller_interface::ControllerInt
   /// Turn the task twist into the seven joint velocities and write them.
   bool writeJointVelocities(const Eigen::Matrix<double, 6, 1>& twist, const Vector7d& q,
                             const Matrix67d& jacobian, double dt);
+
+  /// Speed of the tool tip from the MEASURED joint velocities [m/s]. This is the
+  /// FR3's tip frame: the EndoWrist's own joints are not visible from here.
+  [[nodiscard]] double measuredTipSpeed(const Matrix67d& jacobian) const;
+  /// Drop everything that could move the arm (task, posture, return-to-home) and
+  /// start the coordinated stop. Called once, on the tick the guard trips.
+  void beginSpeedStop(const Vector7d& q);
+  /// The only thing that writes commands while the guard is latched.
+  void writeSpeedStop(const Vector7d& q, const Matrix67d& jacobian);
 
   void publishFrames(const rclcpp::Time& time, const Eigen::Isometry3d& base_T_tip);
 
@@ -262,6 +272,12 @@ class LaparoJointVelocityController : public controller_interface::ControllerInt
   /// MEASURED q while the firmware evaluates it at its own q_d; they differ a
   /// little, and this covers the difference.
   double velocity_envelope_scale_{0.95};
+
+  // ---- measured tip speed guard ------------------------------------------
+  TipSpeedGuard::Config speed_guard_config_;
+  TipSpeedGuard speed_guard_;
+  /// The latch as the return_home service sees it (another thread).
+  std::atomic<bool> speed_stop_{false};
 
   // ---- captured at activation -------------------------------------------
   Eigen::Isometry3d base_T_trocar_{Eigen::Isometry3d::Identity()};

@@ -406,6 +406,40 @@ def selftest(verbose: bool = True) -> bool:
           f"손목 Roll 100 -> {final[1]:.1f}도 (최저 {overshoot:.1f}), J7 {math.degrees(final[2] - HOME_J7):+.1f}도, "
           f"그동안 집게 자세 최대 흔들림 {wobble:.2f}도 (서보 지연 30 ms 포함)")
 
+    # FR3 실측 팁 속도 감시 (posture[15]): 걸리면 / 감시가 없으면 추종, 방향 맞춤, 복구를 가리지 않고 끊는다
+    def guard_run(mode: str, require: bool, stop_at: float, value):
+        fr3 = Fr3Sim(p0, R0)
+        q0 = {"Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0, "Grip": 0.0}
+        coord = co.Coordinator(co.Geometry(), replace(
+            co.Split(), follow="button" if mode == "align" else "hold", require_speed_guard=require))
+        coord.enable(dict(q0))
+        before, c = None, None
+        for k in range(200):
+            t = k * 0.005
+            if mode == "restore" and k == 20:
+                coord.disable()
+                fr3.p = fr3.p + np.array([0.01, 0.0, 0.0])
+                coord.enable(dict(q0))
+                coord.restore()
+            st = co.Fr3State(p=fr3.p.copy(), R=fr3.R.copy(), governor=1.0, trocar=fr3.p_rcm,
+                             speed_stop=value if t >= stop_at else False)
+            if t < stop_at:
+                before = (coord.clutch, coord.aligning, coord.restoring, coord.enabled)
+            c = coord.step(t, np.zeros(3), np.eye(3), mode == "follow" and t > 0.1, False, st, dict(q0))
+        off = not (coord.enabled or coord.clutch or coord.aligning or coord.restoring)
+        return before, off, c.info["trip"], float(np.linalg.norm(c.p_cmd - fr3.p)) * 1e3
+
+    res = {m: guard_run(m, True, 0.2, True) for m in ("follow", "align", "restore")}
+    check("FR3 속도 감시 정지", all(b[i] and off and "속도 감시 정지" in trip and err < 1e-6
+                              for i, (b, off, trip, err) in enumerate(res.values())),
+          "추종 / 방향 맞춤 / 복구 중 어느 때 걸려도 꺼지고 그 자리에 선다 "
+          f"(직전 상태 {[b[i] for i, (b, *_) in enumerate(res.values())]})")
+    lost, none = guard_run("follow", True, 0.2, None), guard_run("follow", True, 0.0, None)
+    free = guard_run("follow", False, 0.0, None)
+    check("FR3 속도 감시 없음", lost[1] and "안 들어옴" in lost[2] and none[1] and "안 들어옴" in none[2]
+          and not free[1] and not free[2],
+          "상태가 끊기면 추종을 끊고, 처음부터 없으면 켜지지 않는다 (--no-require-speed-guard 면 예전대로)")
+
     # 6~10) 외부 목표 (source "ext"): 바깥 프로그램이 준 집게 끝 목표를 따라간다
     geom = co.Geometry()
     split = co.Split()

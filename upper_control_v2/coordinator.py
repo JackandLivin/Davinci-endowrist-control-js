@@ -207,6 +207,7 @@ class Split:
                                      #   0.35 를 지난 직후 팁이 명령과 무관하게 25 cm/s 까지 가속해 박았다 (joint_reflex).
                                      #   그 구역에 들어가기 전에 세운다. 묶은 순간보다 0.03 rad 넘게 나빠졌을 때만 건다
                                      #   (여유가 적은 자리에서 다시 묶어 빠져나올 수 있게).
+    require_speed_guard: bool = False  # True = FR3 의 실측 팁 속도 감시 상태가 안 들어오면 켜지 않는다 / 추종을 끊는다
     # 외부 목표 (source "ext"): 바깥 프로그램이 준 집게 끝 목표를 따라갈 때
     ext_v_max: float = 0.030         # 집게 끝 목표가 움직이는 속도 상한 [m/s] (제어기 상한 0.05 에서 레버 보상 몫을 남긴다)
     ext_w_max: float = 30.0          # 집게 자세 목표가 도는 속도 상한 [도/s] (레버 30 mm x 30도/s = 16 mm/s 가 FR3 몫)
@@ -228,6 +229,7 @@ class Fr3State:
     j7: float | None = None          # J7 [rad] (joint_states). 모르면 None -> 롤 안 넘김
     governor: float | None = None    # posture[4]. 1.0 = 안 깎임
     margin: float | None = None      # posture[3]. 한계에 가장 가까운 관절의 남은 각 [rad]
+    speed_stop: bool | None = None   # posture[15]. True = FR3 가 실측 팁 속도 감시로 섰다, None = 감시가 없거나 상태가 끊김
     w: np.ndarray | None = None      # 팁 각속도 (세계) [rad/s]. tip_pose 차분. 피벗 보상 예측용
     trocar: np.ndarray | None = None # 구멍 위치 (제어기 trocar_pose). 없으면 시작 팁 + trocar_depth
 
@@ -771,6 +773,22 @@ class Coordinator:
         if p_prev is not None and dt > 0.0:
             v = float(np.linalg.norm(self.p_cmd - p_prev)) / dt
             self.v_cmd += min(1.0, dt / 0.1) * (v - self.v_cmd)
+
+        # FR3 의 실측 팁 속도 감시: 켜져 있으면 추종 / 복구 / 방향 맞춤을 가리지 않고 끊는다 (손목도 선다)
+        guard = ""
+        if fr3.speed_stop:
+            guard = "FR3 팁 속도 감시 정지 - 팔을 다시 세우고 FR3 제어기를 다시 켜야 풀린다"
+        elif s.require_speed_guard and fr3.speed_stop is None:
+            guard = "FR3 팁 속도 감시 상태가 안 들어옴 (감시가 없는 FR3 제어기이거나 posture 끊김)"
+        if guard and self.enabled:
+            self.trip = guard
+            self.enabled = self.aligning = self.restoring = False
+            if self.clutch:
+                self._release(now)
+                self.clutch = False
+            self.p_hold = fr3.p.copy()
+            self.p_cmd = self.p_hold.copy()
+            self.W_des = self.W_pen = None
 
         # 안전 정지: 크게 넘으면 추종을 끊는다 (이번 틱부터 그 자리에 선다)
         if self.aligning:

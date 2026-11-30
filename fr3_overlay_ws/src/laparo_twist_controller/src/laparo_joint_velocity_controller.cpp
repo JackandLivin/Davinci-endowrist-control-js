@@ -496,6 +496,80 @@ LaparoJointVelocityController::Vector7d LaparoJointVelocityController::limitRate
   return out;
 }
 
+double LaparoJointVelocityController::measuredTipSpeed(const Matrix67d& jacobian) const {
+  const Eigen::Map<const Vector7d> dq(franka_state_->dq.data());
+  return (jacobian.topRows<3>() * dq).norm();
+}
+
+void LaparoJointVelocityController::beginSpeedStop(const Vector7d& q) {
+  speed_stop_.store(true);
+  speed_guard_.beginStop(dq_command_);
+
+  // Nothing upstream of the joints may carry on or come back by itself.
+  homing_ = false;
+  operator_engaged_ = false;
+  command_is_fresh_ = false;
+  applied_twist_.setZero();
+  last_command_angular_.setZero();
+  roll_rate_applied_ = 0.0;
+  roll_rate_ff_ = 0.0;
+  roll_anchored_ = false;
+  target_history_valid_ = false;
+  dq_nullspace_.setZero();
+  nullspace_gradient_.setZero();
+  posture_countdown_ = 0;
+  // "Nothing of the command gets through" -- which is also what makes an upper
+  // controller that does not know the latch flag stop on its governor check.
+  governor_scale_ = 0.0;
+
+  const double margin = (q - Eigen::Map<const Vector7d>(k_joint_lower.data()))
+                            .cwiseMin(Eigen::Map<const Vector7d>(k_joint_upper.data()) - q)
+                            .minCoeff();
+  RCLCPP_ERROR(get_node()->get_logger(),
+               "TIP SPEED STOP: measured %.0f mm/s, limit %.0f mm/s (joint margin %.3f rad). Tip and "
+               "posture motion are both off and stay off, return-to-home included. Re-park the arm "
+               "and restart this controller to release it.",
+               speed_guard_.speed() * 1e3, speed_guard_config_.limit * 1e3, margin);
+}
+
+void LaparoJointVelocityController::writeSpeedStop(const Vector7d& q, const Matrix67d& jacobian) {
+  homing_request_.store(false);
+  homing_active_.store(false);
+
+  // One tick of the limiter's clock, not the measured period: the limiter below
+  // works in k_control_period, and a late tick must not turn into a step.
+  Vector7d dq = speed_guard_.stopCommand(k_control_period);
+  Vector7d lower;
+  Vector7d upper;
+  velocityEnvelope(q, lower, upper);
+  // The envelope closes as a joint nears its stop. Scale the vector, as the
+  // normal path does, so that the joints keep their proportions.
+  double scale = 1.0;
+  for (int i = 0; i < static_cast<int>(k_joints); ++i) {
+    const double allowed = dq(i) > 0.0 ? std::max(upper(i), 0.0) : std::max(-lower(i), 0.0);
+    if (std::abs(dq(i)) > allowed) {
+      scale = std::min(scale, allowed / std::abs(dq(i)));
+    }
+  }
+  dq *= scale;
+
+  const Vector7d dq_next = limitRate(dq, lower, upper);
+  ddq_command_ = (dq_next - dq_command_) / k_control_period;
+  dq_command_ = dq_next;
+  for (std::size_t i = 0; i < k_joints; ++i) {
+    command_interfaces_[velocity_command_index_[i]].set_value(dq_command_(static_cast<int>(i)));
+  }
+
+  // Keep ~/posture truthful: the log of a stop is what the stop is judged by.
+  svd_.compute(jacobian);
+  diag_sigma_min_ = svd_.singularValues()(5);
+  diag_manipulability_ = svd_.singularValues().prod();
+  diag_min_margin_ = (q - Eigen::Map<const Vector7d>(k_joint_lower.data()))
+                         .cwiseMin(Eigen::Map<const Vector7d>(k_joint_upper.data()) - q)
+                         .minCoeff();
+  diag_envelope_use_ = 0.0;
+}
+
 bool LaparoJointVelocityController::writeJointVelocities(
     const Eigen::Matrix<double, 6, 1>& twist, const Vector7d& q, const Matrix67d& jacobian,
     double dt) {
@@ -728,6 +802,9 @@ CallbackReturn LaparoJointVelocityController::on_init() {
   auto_declare<double>("max_roll_acceleration", 3.5);
   auto_declare<double>("feedforward_gain", 0.0);
   auto_declare<double>("feedforward_filter", 0.02);
+  auto_declare<double>("max_measured_tip_speed", TipSpeedGuard::Config{}.limit);
+  auto_declare<double>("tip_speed_filter_time", TipSpeedGuard::Config{}.filter_time);
+  auto_declare<double>("tip_speed_hold_time", TipSpeedGuard::Config{}.hold_time);
   auto_declare<double>("brake_lag_margin", 0.10);
   auto_declare<double>("max_total_angular_acceleration", 1.5);
   auto_declare<double>("max_total_angular_velocity", 2.0);
@@ -934,6 +1011,23 @@ CallbackReturn LaparoJointVelocityController::on_configure(
                  max_joint_jerk_);
     return CallbackReturn::ERROR;
   }
+  speed_guard_config_.limit = node->get_parameter("max_measured_tip_speed").as_double();
+  speed_guard_config_.filter_time = node->get_parameter("tip_speed_filter_time").as_double();
+  speed_guard_config_.hold_time = node->get_parameter("tip_speed_hold_time").as_double();
+  speed_guard_config_.max_acceleration = max_joint_acceleration_;
+  speed_guard_config_.max_jerk = max_joint_jerk_;
+  if (!TipSpeedGuard::valid(speed_guard_config_, std::max(max_linear_velocity_, homing_speed_))) {
+    RCLCPP_FATAL(node->get_logger(),
+                 "max_measured_tip_speed (%.3f) must be above max_linear_velocity (%.3f) and "
+                 "homing_speed (%.3f) and at most %.2f m/s, tip_speed_filter_time (%.3f) in "
+                 "[0, 0.02] s, tip_speed_hold_time (%.3f) in [0, 0.05] s. The guard cannot be "
+                 "switched off.",
+                 speed_guard_config_.limit, max_linear_velocity_, homing_speed_,
+                 TipSpeedGuard::k_limit_ceiling, speed_guard_config_.filter_time,
+                 speed_guard_config_.hold_time);
+    return CallbackReturn::ERROR;
+  }
+  speed_guard_.configure(speed_guard_config_);
   constexpr double kFrankaMaxRotationalVelocity = 2.5;
   if (max_total_angular_velocity_ >= kFrankaMaxRotationalVelocity) {
     RCLCPP_FATAL(node->get_logger(),
@@ -1005,6 +1099,11 @@ CallbackReturn LaparoJointVelocityController::on_configure(
           response->message = "controller is not active";
           return;
         }
+        if (speed_stop_.load()) {
+          response->success = false;
+          response->message = "latched by the tip speed guard; re-park and restart the controller";
+          return;
+        }
         homing_request_.store(true);
         homing_active_.store(true);
         response->success = true;
@@ -1036,7 +1135,7 @@ CallbackReturn LaparoJointVelocityController::on_configure(
   tf_publisher_->msg_.transforms[1].header.frame_id = base_frame_;
   tf_publisher_->msg_.transforms[1].child_frame_id = tip_frame_;
   trocar_publisher_->msg_.header.frame_id = base_frame_;
-  posture_publisher_->msg_.data.resize(14);  // see publishFrames for the layout
+  posture_publisher_->msg_.data.resize(16);  // see publishFrames for the layout
 
   RCLCPP_INFO(node->get_logger(),
               "Configured (joint velocity mode). Posture optimisation %s: manipulability %.2f, "
@@ -1087,6 +1186,9 @@ CallbackReturn LaparoJointVelocityController::on_activate(
   homing_elapsed_ = 0.0;
   homing_request_.store(false);
   homing_active_.store(false);
+  speed_guard_.reset();
+  speed_stop_.store(false);
+  governor_scale_ = 1.0;
 
   applied_twist_.setZero();
   last_command_angular_.setZero();
@@ -1185,6 +1287,21 @@ controller_interface::return_type LaparoJointVelocityController::update(
   // governor sees exactly what it saw in the Cartesian controller, without
   // paying for a second model call.
   const Matrix67d jacobian = tipJacobian(q);
+
+  // Before anything that could command motion, and in every mode: pose, twist
+  // and return-to-home all go through the same solve.
+  if (speed_guard_.update(measuredTipSpeed(jacobian), dt)) {
+    beginSpeedStop(q);
+  }
+  if (speed_guard_.tripped()) {
+    writeSpeedStop(q, jacobian);
+    publish_accumulator_ += dt;
+    if (publish_rate_ > 0.0 && publish_accumulator_ >= 1.0 / publish_rate_) {
+      publish_accumulator_ = 0.0;
+      publishFrames(time, base_T_tip);
+    }
+    return controller_interface::return_type::OK;
+  }
 
   // Roll about the shaft left to the posture term? Pose mode only (a twist
   // command carries its own roll) and never during the return, which restores
@@ -1512,7 +1629,7 @@ void LaparoJointVelocityController::publishFrames(const rclcpp::Time& time,
     trocar_publisher_->unlockAndPublish();
   }
   if (posture_publisher_ && posture_publisher_->trylock()) {
-    // Layout (14 doubles):
+    // Layout (16 doubles; readers may rely on the first 14 staying put):
     //   [0]     manipulability, sqrt(det(J J^T))
     //   [1]     sigma_min of J -- how close the arm is to a singularity
     //   [2]     elbow_up, -1 (elbow under the arm) .. +1 (straight up)
@@ -1521,6 +1638,9 @@ void LaparoJointVelocityController::publishFrames(const rclcpp::Time& time,
     //   [5]     |dq_null|, how hard the posture term is currently pushing [rad/s]
     //   [6]     worst joint's share of its velocity envelope, 1.0 = at the limit
     //   [7..13] the seven commanded joint velocities [rad/s]
+    //   [14]    measured tip speed, filtered [m/s]
+    //   [15]    1.0 = latched by the tip speed guard, 0.0 = armed. Its presence is
+    //           how the upper controller knows that this build has the guard.
     // Worked out here rather than in the 1 kHz path: three model calls for a
     // number nobody reads more often than this.
     diag_elbow_up_ = elbowUp(jointPositions());
@@ -1535,6 +1655,8 @@ void LaparoJointVelocityController::publishFrames(const rclcpp::Time& time,
     for (std::size_t i = 0; i < k_joints; ++i) {
       data[7 + i] = dq_command_(static_cast<int>(i));
     }
+    data[14] = speed_guard_.speed();
+    data[15] = speed_guard_.tripped() ? 1.0 : 0.0;
     posture_publisher_->unlockAndPublish();
   }
 }

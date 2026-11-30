@@ -239,6 +239,7 @@ class EndowristTeleop(tt.TouchTeleop):
         self.j7_index: int | None = None
         self.governor: float | None = None
         self.margin: float | None = None
+        self.speed_stop: bool | None = None      # posture[15]. None = 감시가 없는 FR3 제어기
         self.posture_t = -math.inf
         self.trocar: np.ndarray | None = None    # 제어기 trocar_pose (래치)
         self.trip_logged = ""
@@ -302,6 +303,7 @@ class EndowristTeleop(tt.TouchTeleop):
         d = msg.data
         if len(d) >= 5:
             self.margin, self.governor = float(d[3]), float(d[4])
+            self.speed_stop = d[15] > 0.5 if len(d) >= 16 else None
             self.posture_t = time.monotonic()
 
     # -- 창과 주고받기 (창 스레드에서 부른다) --
@@ -367,6 +369,7 @@ class EndowristTeleop(tt.TouchTeleop):
                        j7=self.j7 if now - self.j7_t < J7_STALE_S else None,
                        governor=self.governor if now - self.posture_t < POSTURE_STALE_S else None,
                        margin=self.margin if now - self.posture_t < POSTURE_STALE_S else None,
+                       speed_stop=self.speed_stop if now - self.posture_t < POSTURE_STALE_S else None,
                        w=self.tip_w.copy(), trocar=self.trocar)
         front, back = bool(buttons & self.clutch_mask), bool(buttons & BTN_BACK)
         pen_age = self._pen_age()
@@ -787,6 +790,9 @@ def main() -> None:
                    help="뒤 버튼을 놓으면 돌아가는 Grip [도]. 안 주면 fr3_endowrist.GRIP_CLOSED. --grip-min 보다 작을 수 없다")
     w.add_argument("--stop-margin", type=float, default=d.stop_margin,
                    help="FR3 관절 여유가 이 아래로 줄어들면 정지 [rad] (0 = 끔). FR3 제어기의 배리어 구역 0.35 보다 크게")
+    w.add_argument("--require-speed-guard", action=argparse.BooleanOptionalAction, default=d.require_speed_guard,
+                   help="FR3 제어기의 실측 팁 속도 감시 상태 (posture[15]) 가 없으면 켜지 않는다. "
+                        "감시는 새 FR3 제어기 (run_fr3_*_new.sh) 에만 있다")
     w.add_argument("--stop-pen-jump", type=float, default=d.stop_pen_jump, help="한 틱 펜 이동이 넘으면 정지 [m]")
     w.add_argument("--stop-pen-speed", type=float, default=d.stop_pen_speed, help="펜 속도가 넘으면 정지 [m/s]")
     w.add_argument("--stop-fr3-err", type=float, default=d.stop_fr3_err, help="FR3 명령-실측 차가 넘으면 정지 [m]")
@@ -862,6 +868,7 @@ def main() -> None:
                   trocar_depth=opt.trocar_depth, pivot_max=opt.pivot_max, depth_min=opt.depth_min, cannula=opt.cannula, retreat_max=opt.retreat,
                   depth_max=opt.depth_max, stop_pen_jump=opt.stop_pen_jump, stop_pen_speed=opt.stop_pen_speed,
                   pen_v_max=opt.pen_v_max, grip_hold_load=opt.grip_hold_load, stop_margin=opt.stop_margin,
+                  require_speed_guard=opt.require_speed_guard,
                   stop_fr3_err=opt.stop_fr3_err, map_roll=opt.map_roll,
                   align_start=opt.align_start, align_time=opt.align_time,
                   dock_open="" if opt.dock_open == "none" else opt.dock_open, follow_ref=opt.follow_ref,

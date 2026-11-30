@@ -12,5 +12,14 @@ log_console_to_session fr3_right
 source /opt/ros/humble/setup.bash
 source ~/Rosota-FR3-Control/ros2_ws/install/setup.bash
 source "$HERE/../fr3_overlay_ws/install/setup.bash"    # 새 제어기 (upstream 1aff3b9 + 셰프트 롤 자유). 없으면 fr3_overlay_ws/README.md
+# 실측 팁 속도 감시가 없는 빌드로는 띄우지 않는다 (overlay 를 안 얹었거나 다시 빌드하지 않은 경우)
+LIB="$(ros2 pkg prefix laparo_twist_controller 2>/dev/null)/lib/liblaparo_twist_controller.so"
+case "$(readlink -f "$LIB")" in
+    "$(readlink -f "$HERE/../fr3_overlay_ws")"/*) ;;
+    *) echo "[정지] fr3_overlay_ws 의 제어기가 아닙니다: $LIB - fr3_overlay_ws/README.md 대로 빌드하세요" >&2; exit 1 ;;
+esac
+if ! grep -q max_measured_tip_speed "$LIB"; then
+    echo "[정지] 이 빌드에는 실측 팁 속도 감시가 없습니다 - fr3_overlay_ws 를 다시 빌드하세요" >&2; exit 1
+fi
 exec ros2 launch laparo_twist_controller laparo_dual.launch.py \
     arms:=right pin_cores:=6 teleop:=false jaws:=false controllers_yaml:="$HERE/config/laparo_joint_teleop_15cm_rollfree.yaml" "$@"

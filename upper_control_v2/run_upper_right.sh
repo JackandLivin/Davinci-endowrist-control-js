@@ -25,5 +25,6 @@ cd "$HERE"
 #   그 각도를 되돌리다 관절 한계에 붙는다 (18:35 실행: 여유 1.20 -> 0.01 rad, 추종 불가).
 # 손목: --load-abort 500 = 순간 부하 차단을 토크 상한 (500) 과 같게 (기본 420: 물체를 물 때 456 ~ 464 가 찍혀 꺼졌다).
 #   지속 부하 차단 (340 이 2 초) 과 토크 상한은 그대로다.
+# --require-speed-guard: 실측 팁 속도 감시가 있는 FR3 제어기 (run_fr3_*_new.sh) 로만 켠다. 예전 판에는 감시가 없다.
 # 뒤에 같은 옵션을 다시 주면 그 값이 쓰인다 (예: ./run_upper_right.sh --scale 0.5).
-exec /usr/bin/python3 upper_teleop.py --no-roll-share --scale 1.0 --pen-v-max 0.04 --stop-pen-speed 0.5 --stop-margin 0.6 --fr3-clutch follow --load-abort 500 --retreat 0.07 --depth-max 0.28 "$@"
+exec /usr/bin/python3 upper_teleop.py --no-roll-share --scale 1.0 --pen-v-max 0.04 --stop-pen-speed 0.5 --stop-margin 0.6 --require-speed-guard --fr3-clutch follow --load-abort 500 --retreat 0.07 --depth-max 0.28 "$@"
